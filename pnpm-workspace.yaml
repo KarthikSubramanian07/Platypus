@@ -9,7 +9,7 @@ onlyBuiltDependencies:
 ignoredBuiltDependencies:
   - better-sqlite3
 
-# eslint and typescript-eslint still require minimatch ^10; only 11.0.1+ fixes
-# the globparts denial-of-service advisory. Drop once upstream moves to 11.
+# eslint and typescript-eslint still require minimatch ^10; only 11.0.25+
+# fixes every open denial-of-service advisory. Drop once upstream moves to 11.
 overrides:
-  minimatch: ^11.0.1
+  minimatch: ^11.0.25
