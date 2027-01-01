@@ -16,7 +16,7 @@ importers:
         version: 10.0.1(eslint@10.17.0)
       '@hono/node-server':
         specifier: ^2.1.13
-        version: 2.2.0(hono@4.13.28)
+        version: 2.2.0(hono@5.0.7)
       '@types/node':
         specifier: ^24.19.5
         version: 24.19.5
@@ -30,8 +30,8 @@ importers:
         specifier: ^17.15.0
         version: 17.15.1
       hono:
-        specifier: ^4.13.26
-        version: 4.13.28
+        specifier: ^5.0.7
+        version: 5.0.7
       playwright:
         specifier: ^1.66.1
         version: 1.66.1
@@ -85,20 +85,20 @@ importers:
         specifier: workspace:*
         version: link:../shared
       hono:
-        specifier: ^4.13.26
-        version: 4.13.28
+        specifier: ^5.0.7
+        version: 5.0.7
 
   packages/shared:
     dependencies:
       '@hono/node-server':
         specifier: ^2.1.13
-        version: 2.2.0(hono@4.13.28)
+        version: 2.2.0(hono@5.0.7)
       better-sqlite3:
         specifier: ^13.2.0
         version: 13.2.0
       hono:
-        specifier: ^4.13.26
-        version: 4.13.28
+        specifier: ^5.0.7
+        version: 5.0.7
       ulid:
         specifier: ^3.0.2
         version: 3.0.2
@@ -125,8 +125,8 @@ importers:
         specifier: ^2.10.3
         version: 2.10.3
       hono:
-        specifier: ^4.13.26
-        version: 4.13.28
+        specifier: ^5.0.7
+        version: 5.0.7
       libphonenumber-js:
         specifier: ^1.13.19
         version: 1.13.19
@@ -148,7 +148,7 @@ importers:
         version: 1.22.0(zod@4.6.7)
       '@hono/node-server':
         specifier: ^2.1.13
-        version: 2.2.0(hono@4.13.28)
+        version: 2.2.0(hono@5.0.7)
       '@modelcontextprotocol/server':
         specifier: ^2.6.0
         version: 2.6.0
@@ -159,8 +159,8 @@ importers:
         specifier: workspace:*
         version: link:../text
       hono:
-        specifier: ^4.13.26
-        version: 4.13.28
+        specifier: ^5.0.7
+        version: 5.0.7
       ulid:
         specifier: ^3.0.2
         version: 3.0.2
@@ -1077,6 +1077,10 @@ packages:
     resolution: {integrity: sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw==}
     engines: {node: '>=16.9.0'}
 
+  hono@5.0.7:
+    resolution: {integrity: sha512-YZ0M/t5liB3gN9ik2qzVucEixBVRT/Yv3RL4WrQH+LHD1Bkxk3GKaHJ+eAj+4LtLq+2rA1Ce2tsaO2pNW3e5nQ==}
+    engines: {node: '>=22.12.0'}
+
   hookified@1.15.1:
     resolution: {integrity: sha512-MvG/clsADq1GPM2KGo2nyfaWVyn9naPiXrqIe4jYjXNZQt238kWyOGrsyc/DmRAQ+Re6yeo6yX/yoNCG5KAEVg==}
 
@@ -1838,6 +1842,10 @@ snapshots:
     dependencies:
       hono: 4.13.28
 
+  '@hono/node-server@2.2.0(hono@5.0.7)':
+    dependencies:
+      hono: 5.0.7
+
   '@humanfs/core@0.19.2':
     dependencies:
       '@humanfs/types': 0.15.0
@@ -2520,6 +2528,8 @@ snapshots:
       function-bind: 1.1.2
 
   hono@4.13.28: {}
+
+  hono@5.0.7: {}
 
   hookified@1.15.1: {}
 
