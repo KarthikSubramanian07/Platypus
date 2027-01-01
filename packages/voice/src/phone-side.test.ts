@@ -76,6 +76,17 @@ describe("phone side controls", () => {
     side.calls.dispose();
   });
 
+  it.each(["null", "42", "[]", "{}", "{oops", ""])("asks for a body when the owner reply is %j", async (sent) => {
+    const db = openDb(":memory:");
+    const side = createPhoneSide({ db, bus: new EventBus() }, { env: ENV, fakeTimeScale: 0 });
+    const app = new Hono();
+    side.mount(app);
+    const res = await app.request("/demo/owner-reply", { method: "POST", headers: { "content-type": "application/json" }, body: sent });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ ok: false, reason: "body is required" });
+    side.calls.dispose();
+  });
+
   it("refuses an oversized demo body and clamps the replay pacing", async () => {
     const db = openDb(":memory:");
     const side = createPhoneSide({ db, bus: new EventBus() }, { env: ENV, fakeTimeScale: 0 });
