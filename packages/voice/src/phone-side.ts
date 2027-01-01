@@ -113,7 +113,8 @@ export function createPhoneSide(deps: SideDeps, options: PhoneSideOptions = {}):
     );
     // The owner's side of the Dial-to-Dial rail: the dashboard's owner phone replies from here.
     app.post("/demo/owner-reply", async (c) => {
-      const body = String(((await c.req.json().catch(() => ({}))) as { body?: unknown }).body ?? "").trim().slice(0, 300);
+      const sent = (await c.req.json().catch(() => null)) as { body?: unknown } | null;
+      const body = String(sent?.body ?? "").trim().slice(0, 300);
       if (!body) return c.json({ ok: false, reason: "body is required" }, 400);
       return c.json(await ownerReply(body));
     });
