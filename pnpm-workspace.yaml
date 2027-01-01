@@ -13,3 +13,4 @@ ignoredBuiltDependencies:
 # fixes every open denial-of-service advisory. Drop once upstream moves to 11.
 overrides:
   minimatch: ^11.0.25
+  ws: ^8.23.4
