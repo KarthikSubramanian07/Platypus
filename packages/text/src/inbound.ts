@@ -17,11 +17,13 @@ import {
 import { sanitizeUntrustedText } from "@platypus/shared/safety";
 import { classifyReply, type ClassifyResult, type ReplyingTo } from "./classify";
 import {
+  composeClosed,
   composeConfirmPrompt,
   composeCounterAck,
   composeNoted,
   composeReactionPrompt,
   composeReceipt,
+  composeTooLate,
   composeUndone,
   DECLINE_ACK_COPY,
   HELP_COPY,
@@ -70,20 +72,26 @@ function isUniqueViolation(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && String((error as { code: unknown }).code).startsWith("SQLITE_CONSTRAINT");
 }
 
-/** The booking a reply is about: the message it threads onto, a short code in it, or the newest open request. */
+/**
+ * The booking a reply is about: the message it threads onto, a short code in it, or the newest
+ * open request. A reply that names a job no longer pending is about that job and no other: its
+ * "Y" must never fall through and confirm a different one.
+ */
 function resolveBooking(deps: TextDeps, business: Business, input: InboundInput): Booking | null {
+  const named: Booking[] = [];
   if (input.reply_to_id) {
     const target = getMessageByProviderId(deps.db, input.reply_to_id);
     if (target?.direction === "outbound" && target.business_id === business.id && target.booking_id) {
       const booking = getRow(deps.db, "bookings", target.booking_id);
-      if (booking?.status === "pending") return booking;
+      if (booking) named.push(booking);
     }
   }
   const code = SHORT_CODE_IN_TEXT.exec(input.body)?.[1];
   if (code) {
     const booking = getBookingByShortCode(bookingCtx(deps), code);
-    if (booking && booking.business_id === business.id && booking.status === "pending") return booking;
+    if (booking?.business_id === business.id) named.push(booking);
   }
+  if (named.length) return named.find((b) => b.status === "pending") ?? named[0]!;
   return (
     selectRows(
       deps.db,
@@ -148,7 +156,10 @@ export async function handleInbound(deps: TextDeps, input: InboundInput): Promis
     getBusinessByNumber(deps.db, from) ??
     (deps.ownerLine && from === deps.ownerLine ? getBusinessBySlug(deps.db, DEMO_SHOP_SLUG) : undefined) ??
     null;
-  const booking = business ? resolveBooking(deps, business, input) : null;
+  const about = business ? resolveBooking(deps, business, input) : null;
+  /** Only a pending job can be answered; `closed` is one the owner named that has moved on. */
+  const booking = about?.status === "pending" ? about : null;
+  const closed = about && !booking ? about : null;
   const at = now(deps);
 
   let message: Message;
@@ -156,7 +167,7 @@ export async function handleInbound(deps: TextDeps, input: InboundInput): Promis
     message = insertRow(deps.db, "messages", {
       id: newId("message", at.getTime()),
       business_id: business?.id ?? null,
-      booking_id: booking?.id ?? null,
+      booking_id: about?.id ?? null,
       direction: "inbound",
       channel: input.channel,
       from_e164: from,
@@ -176,7 +187,7 @@ export async function handleInbound(deps: TextDeps, input: InboundInput): Promis
   record(deps, {
     type: "message.received",
     actor: "owner",
-    refs: { message_id: message.id, ...(business ? { business_id: business.id } : {}), ...(booking ? { booking_id: booking.id } : {}) },
+    refs: { message_id: message.id, ...(business ? { business_id: business.id } : {}), ...(about ? { booking_id: about.id } : {}) },
     payload: { channel: input.channel, body: message.body, ...(input.reaction ? { reaction: input.reaction } : {}) },
     reason: business ? "owner replied" : "a number we do not know texted us",
   });
@@ -207,7 +218,7 @@ export async function handleInbound(deps: TextDeps, input: InboundInput): Promis
   record(deps, {
     type: "reply.classified",
     actor: "system",
-    refs: { message_id: message.id, business_id: business.id, ...(booking ? { booking_id: booking.id } : {}) },
+    refs: { message_id: message.id, business_id: business.id, ...(about ? { booking_id: about.id } : {}) },
     payload: {
       class: result.classification.class,
       method: result.method,
@@ -221,11 +232,17 @@ export async function handleInbound(deps: TextDeps, input: InboundInput): Promis
     confidence: result.classification.confidence,
   });
 
-  const done = (action: string): InboundOutcome => ({ status: "processed", message_id: message.id, business_id: business.id, booking_id: booking?.id ?? null, result, action });
+  const done = (action: string): InboundOutcome => ({ status: "processed", message_id: message.id, business_id: business.id, booking_id: about?.id ?? null, result, action });
   const say = (body: string, options: ReplyOptions) => reply(deps, business, input, from, body, options);
 
   if (result.action === "keyword" && result.keyword) {
     return done(await handleKeyword(deps, business, message, result, say));
+  }
+  if (closed) {
+    if (["confirm", "decline", "counter"].includes(result.action)) {
+      await say(composeClosed(closed, business.timezone), { kind: "ack", booking_id: closed.id, requireOptIn: true, reason: `reply about a job that is already ${closed.status}` });
+    } else if (result.action === "note") noteFor(deps, business, message, result, closed);
+    return done("booking_closed");
   }
   if (!booking) {
     if (["confirm", "decline", "counter"].includes(result.action)) await say(NO_OPEN_JOB_COPY, { kind: "ack", requireOptIn: true, reason: "reply with no open request" });
@@ -244,6 +261,11 @@ export async function handleInbound(deps: TextDeps, input: InboundInput): Promis
       } catch (error) {
         if (!(error instanceof BookingError)) throw error;
         record(deps, { type: "reply.unactionable", actor: "system", refs: { message_id: message.id, booking_id: booking.id, business_id: business.id }, payload: { error: error.code }, reason: error.message });
+        if (error.code === "slot_passed") {
+          transition(ctx, booking.id, "expired", { actor: "system", reason: "the owner said yes after the time had passed", payload: { message_id: message.id } });
+          await say(composeTooLate(booking, tz), { kind: "ack", booking_id: booking.id, requireOptIn: true, reason: "a yes that came too late" });
+          return done("too_late");
+        }
         return done("confirm_failed");
       }
     }

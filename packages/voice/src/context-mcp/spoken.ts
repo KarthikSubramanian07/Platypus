@@ -13,6 +13,7 @@ const SPOKEN: Record<VoiceToolFailureCode, string> = {
   wrong_business: "That business_id is not the business on this call, so retry once with the business_id from your instructions.",
   invalid_input: "Some details were missing or malformed, so check the tool's fields and try once more.",
   slot_unavailable: "That time is taken, so ask the owner for another time.",
+  slot_passed: "That time has already passed, so ask the owner for a later one.",
   hold_not_active: "That hold expired, so call hold_slot again for the same time, then create_booking.",
   invalid_evidence: "The booking was not confirmed, so ask the owner to say yes again and call create_booking with their exact words.",
   confirm_requires_evidence: "The booking was not confirmed, so ask the owner to say yes again and call create_booking with their exact words.",

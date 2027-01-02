@@ -190,6 +190,10 @@ export function confirm(ctx: BookingContext, bookingId: string, evidence: Confir
     if (!CONFIRMABLE_STATUSES.includes(booking.status)) throw new InvalidTransitionError(booking.status, "confirmed");
     expireHoldsInTx(ctx, record, now);
     const actor = verifyEvidence(ctx, booking, evidence);
+    const over = booking.slot_end ?? booking.window_end;
+    if (over !== null && Date.parse(over) <= now.getTime()) {
+      throw new BookingError("slot_passed", `Cannot confirm ${booking.short_code}: its time has already passed`);
+    }
     assertSlotStillFree(ctx, booking);
     const iso = now.toISOString();
     // A yes that arrived before it was matched to a booking is bound to this one, so it cannot confirm a second.

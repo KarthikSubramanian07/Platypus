@@ -233,6 +233,24 @@ describe("text evidence", () => {
   });
 });
 
+describe("a yes after the time has passed", () => {
+  it.each([["the end of the slot", 0, "slot_passed"], ["a minute before it", -60_000, null]])("is judged at %s", (_when, offset, code) => {
+    const booking = request();
+    placeHold(ctx, { ...SLOT, business_id: sal.id, booking_id: booking.id, created_by: "system" });
+    clock.set(new Date(Date.parse(SLOT.slot_end) + offset));
+    const yes = () => confirm(ctx, booking.id, { kind: "text", messageId: insertInbound(sal, "accept").id });
+    if (code === null) return expect(yes().status).toBe("confirmed");
+    expect(yes).toThrow(expect.objectContaining({ code }));
+    expect(getBooking(ctx, booking.id).status).toBe("pending");
+  });
+
+  it("is refused on a booking with no slot once its window is over", () => {
+    const booking = createBooking(ctx, { business_id: sal.id, agent_id: "a", service: "oil change", window_start: SLOT.slot_start, window_end: SLOT.slot_end });
+    clock.set(SLOT.slot_end);
+    expect(() => confirm(ctx, booking.id, { kind: "text", messageId: insertInbound(sal, "accept").id })).toThrow(expect.objectContaining({ code: "slot_passed" }));
+  });
+});
+
 describe("rule evidence", () => {
   function insertRule(business: Business, status: "draft" | "active", confirmedBy: string | null) {
     const now = clock.now().toISOString();

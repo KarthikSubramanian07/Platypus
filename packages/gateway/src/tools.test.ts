@@ -153,6 +153,14 @@ describe("request_booking", () => {
     expect(types().indexOf("hold.placed")).toBeGreaterThan(types().indexOf("booking.pending"));
   });
 
+  it("holds a time still to come when the window is already under way", async () => {
+    updateRow(db, "businesses", sal.id, { channel_state: "text_enabled" });
+    now = Date.parse("2026-10-12T21:07:00.000Z");
+    const { tools } = gateway();
+    const out = await tools.request_booking(request(), agent);
+    expect(getRow(db, "bookings", out.booking_id)).toMatchObject({ slot_start: "2026-10-12T21:15:00.000Z", slot_end: "2026-10-12T22:00:00.000Z" });
+  });
+
   it("falls back to a call when the text side says it needs one, releasing the hold", async () => {
     updateRow(db, "businesses", sal.id, { channel_state: "text_enabled" });
     const stub = stubOwner({ needs_call: true, reason: "no iMessage on that number" });

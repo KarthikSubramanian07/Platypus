@@ -8,6 +8,7 @@ export class BookingError extends Error {
       | "confirm_requires_evidence"
       | "invalid_evidence"
       | "slot_unavailable"
+      | "slot_passed"
       | "hold_not_active"
       | "invalid_slot",
     message: string,

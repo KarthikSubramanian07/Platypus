@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { getActiveConsent, getRow, selectRows } from "@platypus/shared/db";
+import { transition } from "@platypus/shared/booking";
 import { auditEventLog } from "@platypus/shared/audit";
 import { NumberNotAllowedError } from "@platypus/shared/safety";
 import { HELP_COPY, RESUME_COPY, STOP_COPY } from "./copy";
@@ -7,6 +8,7 @@ import { createEventsConsumer } from "./events-consumer";
 import type { ReplyModel } from "./model";
 import { OwnerRateLimitedError, RoutingUnavailableError } from "./outbound";
 import { LookupUnavailableError, SendOutcomeUnknownError } from "./dial-messaging";
+import { createTextService } from "./index";
 import { harness, OUR_NUMBER } from "./test-helpers";
 import { MAX_WEBHOOK_BYTES, verifyDialSignature } from "./webhook";
 
@@ -301,6 +303,73 @@ describe("replies that are not a plain yes", () => {
     await h.service.drain();
     expect(h.outbox()).toEqual([]);
     expect(h.events("reply.classified")).toHaveLength(0);
+  });
+});
+
+describe("a reply about a job that has moved on", () => {
+  async function twoJobs() {
+    const h = harness();
+    const a = h.booking;
+    await h.service.sendBookingRequest({ booking_id: a.id, business_id: h.sal.id });
+    const b = h.newBooking("tire rotation", "2026-10-14T17:00:00.000Z");
+    await h.service.sendBookingRequest({ booking_id: b.id, business_id: h.sal.id });
+    const threadOnA = { replyToId: selectRows(h.db, "messages", "booking_id = ?", [a.id])[0]!.provider_message_id };
+    transition(h.ctx, a.id, "cancelled", { actor: "agent", reason: "changed plans" });
+    const status = (id: string) => getRow(h.db, "bookings", id)!.status;
+    return { h, a, b, threadOnA, status };
+  }
+
+  it.each(["Y", "N", "3pm"])("%s threaded to a cancelled job never answers the other open one", async (body) => {
+    const { h, a, b, threadOnA, status } = await twoJobs();
+    await h.post(h.inbound(body, threadOnA));
+    await h.service.drain();
+    expect([status(a.id), status(b.id)]).toEqual(["cancelled", "pending"]);
+    expect(h.outbox().at(-1)!.body).toBe(`Thanks. brake inspection, Tue 10am (${a.short_code}) was cancelled. Nothing changed.`);
+    expect(h.events("message.received").at(-1)!.refs.booking_id).toBe(a.id);
+  });
+
+  it("a model's yes that carries the cancelled job's code does not confirm the other one", async () => {
+    const { h, a, b, status } = await twoJobs();
+    const yes: ReplyModel = { name: "yes", classify: async () => ({ class: "accept", confidence: 1, extracted: { time: null, price_cents: null }, ambiguity: null, clarifying_question: null }) };
+    const service = createTextService({ db: h.db, bus: h.bus, clock: h.clock, messaging: h.messaging, textChannel: "imessage", allowedNumbers: [h.sal.phone_e164], ourNumber: OUR_NUMBER, model: yes });
+    const reply = (id: string, code: string) => service.handleInbound({ provider_message_id: id, from: h.sal.phone_e164, to: OUR_NUMBER, channel: "imessage", body: `yes ${code}`, received_at: h.clock.now().toISOString() });
+    expect(await reply("m1", a.short_code)).toMatchObject({ action: "booking_closed", booking_id: a.id });
+    expect(status(b.id)).toBe("pending");
+    expect(await reply("m2", b.short_code)).toMatchObject({ action: "confirmed", booking_id: b.id });
+  });
+
+  it("a code for an open job wins over a thread on a closed one", async () => {
+    const { h, b, threadOnA } = await twoJobs();
+    await h.post(h.inbound(`hmm ${b.short_code}?`, threadOnA));
+    await h.service.drain();
+    expect(h.outbox().at(-1)!.body).toContain("tire rotation");
+  });
+
+  it("a thumbs down on a receipt leaves both the booked job and the open one alone", async () => {
+    const h = harness();
+    await h.service.sendBookingRequest({ booking_id: h.booking.id, business_id: h.sal.id });
+    await h.post(h.inbound("Y"));
+    await h.service.drain();
+    const receipt = h.fake.messages.filter((m) => m.direction === "outbound").at(-1)!;
+    const open = h.newBooking("tire rotation", "2026-10-14T17:00:00.000Z");
+    await h.service.sendBookingRequest({ booking_id: open.id, business_id: h.sal.id });
+    await h.post(h.inbound("", { reaction: "👎", replyToId: receipt.id }));
+    await h.service.drain();
+    expect(getRow(h.db, "bookings", open.id)!.status).toBe("pending");
+    expect(h.outbox().at(-1)!.body).toContain("is already booked. Nothing changed.");
+  });
+});
+
+describe("a yes that comes too late", () => {
+  it("books nothing, expires the job and tells the owner", async () => {
+    const h = harness();
+    await h.service.sendBookingRequest({ booking_id: h.booking.id, business_id: h.sal.id });
+    h.clock.advance(10 * 86_400_000);
+    await h.post(h.inbound("Y"));
+    await h.service.drain();
+    expect(getRow(h.db, "bookings", h.booking.id)).toMatchObject({ status: "expired", confirmation_evidence: null });
+    expect(h.events("reply.unactionable")[0]!.payload).toEqual({ error: "slot_passed" });
+    expect(h.outbox().at(-1)!.body).toBe(`Thanks, but that time has passed, so nothing was booked: brake inspection, Tue 10am. Ref ${h.booking.short_code}.`);
   });
 });
 

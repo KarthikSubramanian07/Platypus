@@ -92,6 +92,7 @@ export const WAIT_RECHECK_MS = 2_000;
 /** What the agent hears when the owner channel or Darwin fails; the raw error stays in the event log. */
 export const DISPATCH_FAILED_REASON = "could not reach the owner yet; still pending";
 const DEFAULT_SLOT_MINUTES = 30;
+const QUARTER_MS = 15 * 60_000;
 const MAX_SLOTS = 20;
 const OUTCOME_STATUS = { completed: "completed", no_show: "no_show", issue: "disputed" } as const;
 const STOPWORDS = new Set(["the", "and", "for", "near", "with", "service", "services", "shop", "book", "need", "appointment", "get"]);
@@ -349,7 +350,12 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
 
   /** Route text: hold the requested start so nobody else takes it while the owner reads the text. */
   function holdRequestedStart(booking: Booking, business: Business, window: Slot): { hold: Hold | null; reasons: string[] } {
-    const start = new Date(window.start);
+    const now = clock.now().getTime();
+    const nextQuarter = Math.ceil(now / QUARTER_MS) * QUARTER_MS;
+    // A window already under way ("any time before 5") has no future start to offer: hold the next quarter
+    // hour, or the owner would be asked about a time that is over and their yes refused as too late.
+    const asked = Date.parse(window.start);
+    const start = new Date(asked >= now ? asked : nextQuarter < Date.parse(window.end) ? nextQuarter : now);
     const end = Math.min(start.getTime() + serviceMinutes(business, booking.service) * 60_000, Date.parse(window.end));
     try {
       const hold = placeHold(bookingCtx, {
