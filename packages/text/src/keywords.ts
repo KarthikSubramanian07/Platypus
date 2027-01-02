@@ -63,13 +63,20 @@ function withoutFiller(words: string): string {
 /** Per se opt-out words: the whole message (fillers aside) is one of these. */
 const STOP_WORDS = new Set(["stop", "stopall", "stop all", "unsubscribe", "cancel", "end", "quit", "revoke", "opt out", "optout", "stop texting", "stop messaging"]);
 
+/** "for a week", "today": a break, not a revocation. Read only after the phrases marked `unlessBrief`. */
+const BRIEF = /^\s*(today|tonight|tomorrow|this (week|weekend|month|morning|afternoon|evening)|for (now|today|tonight|the|this|a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+))\b/;
+
 /**
  * Plain-language revocations, matched anywhere in the message. "stop by" is not one:
- * every pattern needs a texting verb or an explicit removal request.
+ * every pattern needs a texting verb, the texts themselves or an explicit removal request.
  */
-const STOP_PHRASES: { name: string; pattern: RegExp }[] = [
-  { name: "stop_contacting", pattern: /\bstop (texting|txting|messaging|msging|contacting|sending|calling and texting)\b/ },
-  { name: "dont_contact", pattern: /\b(don'?t|do not|dont|never) (text|txt|message|msg|contact|sms) me\b/ },
+const STOP_PHRASES: { name: string; pattern: RegExp; unlessBrief?: boolean }[] = [
+  { name: "stop_contacting", pattern: /\b(?:stop|quit) (texting|txting|messaging|msging|contacting|sending|calling and texting)\b/ },
+  { name: "dont_contact", pattern: /\b(don'?t|do not|dont|never) (text|txt|message|msg|contact|sms) (me|us|this number)\b/ },
+  // "I got no more texts from him" reports something; it asks for nothing.
+  { name: "stop_texts", pattern: /\b(?:stop|quit|(?<!\b(?:got|get|have|had|see|saw|has|are|were) )no more)(?: (?:all|of|the|these|those|this|your|any|sending))* (?:texts?|txts?|messages?|msgs?|sms)\b/, unlessBrief: true },
+  // "stop calling me, just text" asks for texts, so a call phrase that goes on to mention them is left to the next layer.
+  { name: "stop_calling", pattern: /\b(?:stop|quit) calling(?: (?:me|us|here|this number|my (?:shop|phone|number))\b|$)(?!.*\b(?:text|txt|message|msg)\b)/, unlessBrief: true },
   { name: "remove_me", pattern: /\b(remove|delete) (me|my number)\b/ },
   { name: "take_me_off", pattern: /\btake me off\b/ },
   { name: "opt_me_out", pattern: /\bopt me out\b/ },
@@ -79,6 +86,8 @@ const STOP_PHRASES: { name: string; pattern: RegExp }[] = [
   { name: "not_my_number", pattern: /\b(this|that) is not (my|a) (shop|business)\b/ },
 ];
 
+/** "at this number" and "on my cell" say where, not when. */
+const WHERE = /^\s*(at|on) (this|that|my|our) (\w+ )?(number|phone|cell|line|mobile)\b/;
 /**
  * "don't text me before 9am" restricts when, it does not revoke. A revocation
  * phrase directly followed by a time qualifier is left to the next layer, which
@@ -126,11 +135,12 @@ function matchNormalized(words: string): KeywordMatch | null {
   if (!words) return null;
 
   if (STOP_WORDS.has(core) || STOP_WORDS.has(words)) return { keyword: "stop", rule: `opt-out word: ${core || words}` };
-  for (const { name, pattern } of STOP_PHRASES) {
+  for (const { name, pattern, unlessBrief } of STOP_PHRASES) {
     const m = pattern.exec(words);
     if (!m) continue;
-    const after = words.slice(m.index + m[0].length);
+    const after = words.slice(m.index + m[0].length).replace(WHERE, "");
     if (name !== "wrong_number" && TEMPORAL_QUALIFIER.test(after)) continue;
+    if (unlessBrief && BRIEF.test(after)) continue;
     return { keyword: "stop", rule: `opt-out phrase: ${name}`, ...(name === "wrong_number" ? { wrong_number: true } : {}) };
   }
 

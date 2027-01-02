@@ -46,6 +46,43 @@ describe("keywords", () => {
     expect(matchKeyword(t)?.keyword).toBe("stop");
   });
 
+  it.each([
+    "stop these texts",
+    "Stop all texts",
+    "please stop the messages",
+    "stop messages",
+    "No more texts",
+    "no more of these messages please",
+    "quit texting me",
+    "never text us again",
+    "don't contact us",
+    "don't text this number",
+    "don't text me at this number",
+    "do not text me on my personal cell",
+    "stop calling me",
+    "Stop calling us!",
+  ])("plain opt-out %s is honored without a model", (t) => {
+    expect(matchKeyword(t)?.keyword).toBe("stop");
+  });
+
+  it.each([
+    "stop by and text me",
+    "can you stop by this number 12 main st",
+    "don't text me at night",
+    "don't text me on weekends",
+    "don't text me at this number after 9pm",
+    "no more texts after 6pm",
+    "no more texts today",
+    "stop all texts for a week",
+    "stop the messages until monday",
+    "stop calling me before 9am",
+    "stop calling me, just text",
+    "stop calling it a brake job",
+    "I got no more texts from him",
+  ])("%s is not a plain opt-out", (t) => {
+    expect(matchKeyword(t)).toBeNull();
+  });
+
   it("does not read 'stop by' or a time restriction as an opt-out", () => {
     expect(matchKeyword("can you stop by tomorrow")).toBeNull();
     expect(matchKeyword("don't text me before 9am")).toBeNull();
