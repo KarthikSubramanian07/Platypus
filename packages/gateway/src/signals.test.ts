@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { getBusinessBySlug, openDb, seed, type Db } from "@platypus/shared/db";
-import { emit, EventBus, type EmitInput } from "@platypus/shared/events";
+import { emit, EventBus, MAX_EVENTS_PAGE, type EmitInput } from "@platypus/shared/events";
 import { computeSignals } from "./signals";
 
 let db: Db;
@@ -43,5 +43,13 @@ describe("computeSignals", () => {
     at({ type: "agent.tool_called", actor: "agent", payload: { price_cents: 1 } });
 
     expect(computeSignals(db, bizId)).toEqual({ source: "local", typical_price_cents: 9200, median_reply_seconds: 60, acceptance_rate: 2 / 3 });
+  });
+
+  it("still sees a new booking after more searches than one page of the log holds", () => {
+    db.transaction(() => {
+      for (let i = 0; i < MAX_EVENTS_PAGE; i++) at({ type: "agent.tool_called", actor: "agent", payload: { tool: "search_providers" } });
+    })();
+    at({ type: "booking.confirmed", actor: "owner", booking: "bkg_a", payload: { price_cents: 5000 } });
+    expect(computeSignals(db, bizId)).toEqual({ source: "local", typical_price_cents: 5000, acceptance_rate: 1 });
   });
 });

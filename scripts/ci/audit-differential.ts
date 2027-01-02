@@ -303,6 +303,17 @@ function scenarios(): Case[] {
     L.add("call.placement_reconciled", "system", { business_id: BIZ, call_id: "c1" }, { dial_call_id: "d1" });
     L.add("call.placing", "system", { business_id: BIZ, call_id: "c3" });
   });
+  for (const payload of [{ found: false }, { found: true }, { found: "false" }, { found: 0 }, { found: null }, {}] as Record<string, Json>[]) {
+    for (const checked of ["c1", "c9"]) {
+      scene(`placement of c1 unknown, ${checked} checked with ${JSON.stringify(payload)}`, (L) => {
+        L.add("call.placing", "system", { business_id: BIZ, call_id: "c1" });
+        L.add("call.placement_unknown", "system", { business_id: BIZ, call_id: "c1" });
+        L.add("call.placement_checked", "system", { business_id: BIZ, call_id: checked }, payload);
+        L.add("call.placing", "system", { business_id: BIZ, call_id: "c2" });
+        L.add("call.placed", "system", { business_id: BIZ, call_id: "c2" });
+      });
+    }
+  }
   for (const conf of [0.95, 0.9, 0.5, "0.95", true, null]) {
     scene(`do-not-call at confidence ${JSON.stringify(conf)}`, (L) => {
       L.add("call.do_not_call", "voice", { business_id: BIZ }, {}, { confidence: conf });
@@ -443,7 +454,7 @@ const ALL_TYPES = [
   "booking.pending", "booking.quote_pending", "booking.quoted", "booking.countered", "booking.confirmed", "booking.rescheduled", "booking.completed",
   "booking.no_show", "booking.disputed", "booking.declined", "booking.expired", "booking.cancelled", "booking.slot_agreed", "booking.transcript_candidate",
   "booking.route_changed", "hold.placed", "hold.converted", "hold.released", "hold.expired", "call.placing", "call.placed", "call.placement_unknown",
-  "call.placement_reconciled", "call.ended", "call.transcribed", "call.disclosure_missing", "call.disclosure_verified", "call.do_not_call",
+  "call.placement_reconciled", "call.placement_checked", "call.ended", "call.transcribed", "call.disclosure_missing", "call.disclosure_verified", "call.do_not_call",
   "call.status_changed", "voice.tool_called", "transcript.mined", "consent.recorded", "consent.revoked", "message.received", "reply.classified",
   "message.not_sent", "message.sent", "business.channel_changed", "business.listed", "agent.tool_called",
 ];
@@ -498,6 +509,7 @@ function randomLogs(seed: number, count: number): Case[] {
       }
       if (type === "hold.placed" || type === "booking.slot_agreed" || (type.startsWith("booking.") && maybe(0.2))) Object.assign(payload, pick(slots));
       if (type === "call.placed" || type === "call.placing" || type === "call.placement_reconciled") if (maybe(0.5)) payload.dial_call_id = pick(["d1", "d2"]);
+      if (type === "call.placement_checked" && maybe(0.8)) payload.found = pick([false, false, true, null, "false"]);
       if (type === "call.transcribed") payload.turns = pick(turnsPool);
       if (type === "reply.classified") payload.class = pick(["accept", "accept", "decline", "counter", ""]);
       if (type === "message.sent") {

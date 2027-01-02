@@ -4,7 +4,7 @@
  * wants proof in a few minutes. Exits 1 if any step fails.
  *
  *   pnpm verify           # everything
- *   pnpm verify --quick   # skip the slower end-to-end and differential steps
+ *   pnpm verify --quick   # skip the slower Rust differential step
  */
 import { spawnSync } from "node:child_process";
 
@@ -21,9 +21,8 @@ const GOLDEN = "packages/shared/src/testing/fixtures/golden-path.jsonl";
 const STEPS: Step[] = [
   { name: "Lint", proves: "ESLint across every package", cmd: ["pnpm", "-s", "lint"] },
   { name: "Typecheck", proves: "strict TypeScript, every package and the CI scripts", cmd: ["pnpm", "-s", "typecheck"] },
-  { name: "Unit tests", proves: "state machine, consent, routing, Darwin, Dial, texts, site", cmd: ["pnpm", "-s", "test"] },
-  { name: "End to end", proves: "the phone side and the golden path against FakeDial", cmd: ["pnpm", "-s", "test:e2e"], slow: true },
-  { name: "Reply classifier eval", proves: "owner texts classified yes, no, time or unclear", cmd: ["pnpm", "-s", "test:eval"] },
+  // One run of every test file. test:e2e and test:eval are subsets of it, for CI's separate jobs.
+  { name: "Tests", proves: "units, the phone side end to end on FakeDial, the reply classifier eval", cmd: ["pnpm", "-s", "test"] },
   { name: "Golden path fixture", proves: "the recorded demo run has every beat, in order", cmd: ["pnpm", "-s", "ci:golden-path"] },
   { name: "Audit (TypeScript)", proves: "the eight non-negotiables hold on the demo log", cmd: ["pnpm", "-s", "audit:log", GOLDEN, "--no-color"] },
   { name: "Auditors agree (TS and Rust)", proves: "two independent auditors give the same verdict on 1,600+ logs", cmd: ["pnpm", "-s", "ci:audit-diff"], slow: true, needs: "cargo" },

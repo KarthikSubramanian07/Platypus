@@ -177,8 +177,39 @@ export interface MessageView {
   classification?: { class: string; method?: string; confidence: number };
 }
 
+/**
+ * The event ids a state has folded in. Copying a Set for every event makes a long history
+ * quadratic, so successive states share one index and each remembers how much of it is its
+ * own: `with` leaves this value as it was, and only a branch off an older state copies.
+ */
+export class SeenIds implements Iterable<string> {
+  private constructor(
+    private readonly index: Map<string, number>,
+    readonly size: number,
+  ) {}
+  static empty(): SeenIds {
+    return new SeenIds(new Map(), 0);
+  }
+  has(id: string): boolean {
+    const at = this.index.get(id);
+    return at !== undefined && at < this.size;
+  }
+  /** `id` must be new to this value. */
+  with(id: string): SeenIds {
+    const index = this.index.size === this.size ? this.index : new Map([...this].map((seen, i) => [seen, i]));
+    index.set(id, this.size);
+    return new SeenIds(index, this.size + 1);
+  }
+  *[Symbol.iterator](): Iterator<string> {
+    for (const [id, at] of this.index) {
+      if (at >= this.size) return;
+      yield id;
+    }
+  }
+}
+
 export interface DashboardState {
-  seen: ReadonlySet<string>;
+  seen: SeenIds;
   events: StreamEvent[];
   eventCount: number;
   /** True once any event was a replay of the fixture, so the page can say so. */
@@ -200,7 +231,7 @@ export interface DashboardState {
 
 export function initialState(): DashboardState {
   return {
-    seen: new Set(),
+    seen: SeenIds.empty(),
     events: [],
     eventCount: 0,
     replayed: false,
@@ -364,8 +395,7 @@ function append<T>(items: readonly T[], item: T): T[] {
 
 export function reduce(state: DashboardState, event: StreamEvent): DashboardState {
   if (state.seen.has(event.id)) return state;
-  const seen = new Set(state.seen);
-  seen.add(event.id);
+  const seen = state.seen.with(event.id);
   const events = state.events.length >= MAX_EVENTS ? [...state.events.slice(state.events.length - MAX_EVENTS + 1), event] : [...state.events, event];
   let next: DashboardState = { ...state, seen, events, eventCount: state.eventCount + 1, replayed: state.replayed || event.payload.replayed === true };
 

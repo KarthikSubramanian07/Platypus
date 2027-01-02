@@ -20,10 +20,12 @@ export const DEMO_MAX_CALL_SECONDS = 110;
 const PLACING = "Placing";
 /** POST /calls got no definite answer and the list did not show the call. Not live; Dial's list is checked again before any new call. */
 const PLACEMENT_UNKNOWN = "PlacementUnknown";
+/** end_reason of a PLACEMENT_UNKNOWN row once Dial's list has been asked again and still does not show it. A late event can still claim the row. */
+const NOT_ON_DIAL = "not_on_dial";
 const LOCAL_LIVE = [PLACING, "Queued", "Ringing", "In-Progress"];
 const STATE_ORDER = [PLACING, PLACEMENT_UNKNOWN, "Queued", "Ringing", "In-Progress", "Terminated"];
 
-export type CallRefusal = "not_found" | "booking_mismatch" | "do_not_call" | "no_phone" | "live_call" | "cannot_verify" | "rate_limited";
+export type CallRefusal = "not_found" | "booking_mismatch" | "do_not_call" | "opted_out" | "paused" | "no_phone" | "live_call" | "cannot_verify" | "rate_limited";
 
 /**
  * Calls one phone may receive from us in any hour, across every booking and agent. Agents
@@ -32,6 +34,15 @@ export type CallRefusal = "not_found" | "booking_mismatch" | "do_not_call" | "no
  * across restarts too.
  */
 export const MAX_CALLS_PER_NUMBER_PER_HOUR = 6;
+
+/**
+ * A call we still have as live after this long lost its end event, or we crashed while placing
+ * it: Dial's own cap is over, plus three minutes for queueing, ringing and late webhooks.
+ */
+export const STALE_CALL_MS = (MAX_CALL_SECONDS + 180) * 1000;
+
+/** Waits between tries at a transcript Dial could not serve. It may hold a do-not-call request, and Dial announces it once. */
+export const TRANSCRIPT_RETRY_MS: readonly number[] = [1_000, 5_000, 30_000, 120_000, 600_000];
 
 /** startOnboardingCall said no before dialing. Nothing was sent to Dial. */
 export class CallRefusedError extends Error {
@@ -66,6 +77,8 @@ export interface CallServiceOptions {
   callbackNumber?: string;
   /** Overrides MAX_CALLS_PER_NUMBER_PER_HOUR. */
   maxCallsPerNumberPerHour?: number;
+  /** Waits out TRANSCRIPT_RETRY_MS; tests pass one that returns at once. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CallService {
@@ -78,7 +91,7 @@ export interface CallService {
   liveCall(): Call | null;
   /** Re-emits the last call's events (payload.replayed = true) for the dashboard. timeScale 1 = original pacing, 0 = at once. */
   replayLastCall(options?: { timeScale?: number }): Promise<{ call_id: string | null; events: number }>;
-  /** Resolves once every queued Dial event has been processed. */
+  /** Resolves once every queued Dial event has been processed. A transcript waiting for its next try is not queued yet. */
   idle(): Promise<void>;
   /** Clears timers and unsubscribes from an in-process event source. */
   dispose(): void;
@@ -99,6 +112,9 @@ export function createCallService(options: CallServiceOptions): CallService {
   const parked: Envelope[] = []; // events that arrived before POST /calls returned
   const capTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let queue: Promise<unknown> = Promise.resolve();
+  const retryWait = options.sleep ?? ((ms: number) => new Promise<void>((r) => void setTimeout(r, ms).unref?.()));
+  const retriesUsed = new Map<string, number>(); // by envelope id
+  let disposed = false;
 
   const refsFor = (row: Call) => ({ call_id: row.id, business_id: row.business_id, ...(row.booking_id ? { booking_id: row.booking_id } : {}) });
   const now = () => clock.now().toISOString();
@@ -106,6 +122,15 @@ export function createCallService(options: CallServiceOptions): CallService {
   function refuse(code: CallRefusal, message: string, refs: Record<string, string>): never {
     record({ type: "call.refused", actor: "system", refs, payload: { code }, reason: message });
     throw new CallRefusedError(code, message);
+  }
+
+  /** Why this owner must not be rung, from the database as it is now: they can text STOP while we wait on Dial. */
+  function refuseIfUnwanted(businessId: string, refs: Record<string, string>): void {
+    const business = getBusiness(db, businessId);
+    const dncEvent = selectRows(db, "events", "business_id = ? AND type = 'call.do_not_call' AND confidence >= 0.9", [businessId])[0];
+    if (business?.do_not_call || dncEvent) refuse("do_not_call", "The owner asked not to be called again", refs);
+    if (business?.channel_state === "unlisted") refuse("opted_out", "The owner opted out (STOP)", refs);
+    if (business?.channel_state === "paused") refuse("paused", "The owner paused Platypus", refs);
   }
 
   // ---- Placing the call ---------------------------------------------------------
@@ -116,8 +141,7 @@ export function createCallService(options: CallServiceOptions): CallService {
     const business = getBusiness(db, input.business_id);
     if (!booking || !business) return refuse("not_found", "Unknown booking or business", refs);
     if (booking.business_id !== business.id) return refuse("booking_mismatch", "The booking belongs to a different business", refs);
-    const dncEvent = selectRows(db, "events", "business_id = ? AND type = 'call.do_not_call' AND confidence >= 0.9", [business.id])[0];
-    if (business.do_not_call || dncEvent) return refuse("do_not_call", "The owner asked not to be called again", refs);
+    refuseIfUnwanted(business.id, refs);
     const to = business.phone_e164;
     if (!to) return refuse("no_phone", "The business has no phone number", refs);
     const hourAgo = new Date(clock.now().getTime() - 3_600_000).toISOString();
@@ -126,9 +150,11 @@ export function createCallService(options: CallServiceOptions): CallService {
     if (lastHour >= callLimit) return refuse("rate_limited", `This owner already got ${lastHour} calls from Platypus in the last hour; the most is ${callLimit}`, refs);
 
     // Non-negotiable 4: never two calls to one number. Local state first (synchronously, so two
-    // concurrent requests cannot both pass), then Dial's own list.
+    // concurrent requests cannot both pass), then Dial's own list. A row too old to still be live
+    // does not block by itself, but only Dial's answer clears it (settleEarlierCalls).
     const localLive = selectRows(db, "calls", `to_e164 = ? AND status IN (${LOCAL_LIVE.map(() => "?").join(", ")})`, [to, ...LOCAL_LIVE]);
-    if (placing.has(to) || localLive.length > 0) return refuse("live_call", "A call to this business is already live", refs);
+    const staleBefore = new Date(clock.now().getTime() - STALE_CALL_MS).toISOString();
+    if (placing.has(to) || localLive.some((c) => c.created_at > staleBefore)) return refuse("live_call", "A call to this business is already live", refs);
     placing.add(to);
     try {
       let dialLive: WireCall | undefined;
@@ -138,10 +164,69 @@ export function createCallService(options: CallServiceOptions): CallService {
         return refuse("cannot_verify", `Could not list Dial calls to check for a live one: ${(error as Error).message}`, refs);
       }
       if (dialLive) return refuse("live_call", "Dial shows a call to this number is already live", refs);
+      await settleEarlierCalls(to, refs);
+      refuseIfUnwanted(business.id, refs);
       return await place(booking, business.id, to);
     } finally {
       placing.delete(to);
       drainParked();
+    }
+  }
+
+  /**
+   * Asks Dial about every earlier call to this number whose ending we missed: one with no end
+   * recorded, one whose placement got no answer, and one whose transcript we failed to
+   * read. Nothing is cleared on a guess: without a definite answer from Dial, no new call.
+   */
+  async function settleEarlierCalls(to: string, refs: Record<string, string>): Promise<void> {
+    const rows = selectRows(
+      db,
+      "calls",
+      `to_e164 = ? AND (
+        (ended_at IS NULL AND (dial_call_id IS NOT NULL OR status = ? OR (status = ? AND end_reason = 'placement_unknown')))
+        OR (dial_call_id IS NOT NULL AND transcript_turns IS NULL AND EXISTS (SELECT 1 FROM events e WHERE e.call_id = calls.id AND e.type = 'call.event_failed')))`,
+      [to, PLACING, PLACEMENT_UNKNOWN],
+      "created_at",
+    );
+    for (const row of rows) {
+      let found: WireCall | undefined;
+      try {
+        found = row.dial_call_id ? await getCallIfKnown(row.dial_call_id) : await findUntracked(to, new Date(row.created_at));
+      } catch (error) {
+        return refuse("cannot_verify", `Could not ask Dial how an earlier call ended: ${(error as Error).message}`, refs);
+      }
+      await settle(row, found, refs);
+    }
+    // An event for one of these calls may be half processed, its do-not-call request not yet stored.
+    if (rows.length) await queue;
+  }
+
+  async function settle(asked: Call, found: WireCall | undefined, refs: Record<string, string>): Promise<void> {
+    let row = getRow(db, "calls", asked.id)!;
+    if (row.dial_call_id !== asked.dial_call_id) return refuse("live_call", "Dial just reported an earlier call to this number", refs);
+    if (!row.dial_call_id && !found) {
+      updateRow(db, "calls", row.id, { status: PLACEMENT_UNKNOWN, end_reason: NOT_ON_DIAL, updated_at: now() });
+      record({ type: "call.placement_checked", actor: "system", refs: refsFor(row), payload: { found: false }, reason: "Dial's list, asked again, does not show the call: it was never placed" });
+      return;
+    }
+    if (!row.dial_call_id && found) row = attach(row, found.id, "Dial's list, asked again, shows the call whose placement was unknown");
+    if (found && isLiveState(found.status.state)) return refuse("live_call", "Dial shows an earlier call to this number is still live", refs);
+    if (found && found.status.state !== "Terminated") return refuse("cannot_verify", `Dial reports an earlier call to this number as ${found.status.state}`, refs);
+    onEnded(
+      row,
+      { callId: row.dial_call_id!, status: found ? (found.status.terminationType ?? "unknown") : "not_found", durationSeconds: found?.duration ?? null },
+      found ? "Dial says the call is over; its end event never arrived" : "Dial has no such call",
+    );
+    if (found?.transcriptTurns?.length) await storeTranscript(row, found);
+  }
+
+  /** undefined when Dial answers that it has no such call; any other failure is no answer and throws. */
+  async function getCallIfKnown(dialCallId: string): Promise<WireCall | undefined> {
+    try {
+      return await calls.getCall(dialCallId);
+    } catch (error) {
+      if (error instanceof DialApiError && error.status === 404) return undefined;
+      throw error;
     }
   }
 
@@ -254,27 +339,32 @@ export function createCallService(options: CallServiceOptions): CallService {
 
   /** After an ambiguous POST: the newest live or just-created call to this number that we do not already track. */
   async function reconcile(to: string, since: Date): Promise<WireCall | undefined> {
-    try {
-      const listed = await calls.listCalls({ contact: to, since: new Date(since.getTime() - 60_000).toISOString() });
-      return listed.find(
-        (c) => c.to === to && !getCallByDialId(db, c.id) && (isLiveState(c.status.state) || (c.createdAt ? Date.parse(c.createdAt) >= since.getTime() - 60_000 : false)),
-      );
-    } catch {
-      return undefined;
-    }
+    return findUntracked(to, since).catch(() => undefined);
+  }
+
+  async function findUntracked(to: string, since: Date): Promise<WireCall | undefined> {
+    const listed = await calls.listCalls({ contact: to, since: new Date(since.getTime() - 60_000).toISOString() });
+    return listed.find(
+      (c) => c.to === to && !getCallByDialId(db, c.id) && (isLiveState(c.status.state) || (c.createdAt ? Date.parse(c.createdAt) >= since.getTime() - 60_000 : false)),
+    );
+  }
+
+  /** Ties a call whose POST got no answer to the call Dial knows. */
+  function attach(row: Call, dialCallId: string, reason: string): Call {
+    const attached = updateRow(db, "calls", row.id, { dial_call_id: dialCallId, status: "Queued", end_reason: null, updated_at: now() });
+    record({ type: "call.placement_reconciled", actor: "system", refs: refsFor(attached), payload: { dial_call_id: dialCallId }, reason });
+    return attached;
   }
 
   // ---- Dial events ----------------------------------------------------------------
 
   function rowForEvent(callId: string, to: string | null | undefined): Call | undefined {
     const known = getCallByDialId(db, callId);
-    if (known || !to) return known;
+    // While a call to this number is being placed the event may be its own: park it, do not hand it to an older row.
+    if (known || !to || placing.has(to)) return known;
     // A call whose POST got no answer: attach it when Dial tells us about it.
     const pending = selectRows(db, "calls", "dial_call_id IS NULL AND to_e164 = ? AND status = ?", [to, PLACEMENT_UNKNOWN], "created_at DESC")[0];
-    if (!pending) return undefined;
-    const attached = updateRow(db, "calls", pending.id, { dial_call_id: callId, status: "Queued", end_reason: null, updated_at: now() });
-    record({ type: "call.placement_reconciled", actor: "system", refs: refsFor(attached), payload: { dial_call_id: callId }, reason: "Dial reported the call whose placement was unknown" });
-    return attached;
+    return pending && attach(pending, callId, "Dial reported the call whose placement was unknown");
   }
 
   function drainParked(): void {
@@ -329,8 +419,21 @@ export function createCallService(options: CallServiceOptions): CallService {
       processed.delete(env.id);
       const message = (error as Error).message;
       record({ type: "call.event_failed", actor: "system", refs: refsFor(row), payload: { dial_event_id: env.id, dial_event_type: env.type }, reason: message.slice(0, 300) });
+      // The webhook was already answered, so Dial will not announce this transcript again.
+      if (env.type === "call.transcribed") retryLater(env);
       return { handled: false, reason: `failed: ${message}` };
     }
+  }
+
+  /** Puts the event back in the queue after a wait, without holding up the events of other calls. */
+  function retryLater(env: Envelope): void {
+    const used = retriesUsed.get(env.id) ?? 0;
+    const wait = TRANSCRIPT_RETRY_MS[used];
+    if (wait === undefined) return;
+    retriesUsed.set(env.id, used + 1);
+    void retryWait(wait)
+      .then(() => (disposed ? undefined : enqueue(env)))
+      .catch(() => undefined);
   }
 
   function onStatusChanged(row: Call, data: ReturnType<typeof StatusChangedData.parse>) {
@@ -350,7 +453,7 @@ export function createCallService(options: CallServiceOptions): CallService {
     return { handled: true, reason: "status updated" };
   }
 
-  function onEnded(row: Call, data: ReturnType<typeof CallEndedData.parse>) {
+  function onEnded(row: Call, data: ReturnType<typeof CallEndedData.parse>, reason = "Dial reported the call ended") {
     clearCap(row.id);
     if (row.ended_at) return { handled: true, reason: "already ended" };
     updateRow(db, "calls", row.id, {
@@ -365,14 +468,18 @@ export function createCallService(options: CallServiceOptions): CallService {
       actor: "system",
       refs: refsFor(row),
       payload: { duration_seconds: data.durationSeconds ?? null, status: data.status, canceled: data.canceled ?? false },
-      reason: "Dial reported the call ended",
+      reason,
     });
     return { handled: true, reason: "call ended" };
   }
 
   async function onTranscribed(row: Call) {
     if (row.transcript_turns) return { handled: true, reason: "already transcribed" };
-    const call = await calls.getCall(row.dial_call_id!);
+    return storeTranscript(row, await calls.getCall(row.dial_call_id!));
+  }
+
+  async function storeTranscript(row: Call, call: WireCall) {
+    if (getRow(db, "calls", row.id)?.transcript_turns) return { handled: true, reason: "already transcribed" };
     const turns: TranscriptTurn[] = (call.transcriptTurns ?? []).map((t) => ({
       speaker: t.speaker === "agent" || t.speaker === "user" ? t.speaker : "transfer_target",
       text: t.text,
@@ -430,6 +537,7 @@ export function createCallService(options: CallServiceOptions): CallService {
 
     const dnc = mined.findings.find((f) => f.kind === "do_not_call" && f.confidence >= 0.9);
     if (dnc) {
+      updateRow(db, "businesses", row.business_id, { do_not_call: true, updated_at: now() });
       record({
         type: "call.do_not_call",
         actor: "system",
@@ -615,6 +723,7 @@ export function createCallService(options: CallServiceOptions): CallService {
       }
     },
     dispose: () => {
+      disposed = true;
       unsubscribe?.();
       for (const t of capTimers.values()) clearTimeout(t);
       capTimers.clear();

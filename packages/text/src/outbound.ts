@@ -1,8 +1,9 @@
 import { DEMO_SHOP_SLUG } from "@platypus/shared/db";
+import { resumeIfPauseElapsed } from "@platypus/shared/booking";
 import { maskNumber } from "@platypus/shared/config";
-import { getActiveConsent, getRow, insertRow, selectRows, updateRow, type Booking, type Business, type Message } from "@platypus/shared/db";
+import { getActiveConsent, getRow, insertRow, selectRows, type Booking, type Business, type Message } from "@platypus/shared/db";
 import { composeBookingRequest } from "./copy";
-import { latestEvents, newId, now, numberRef, record, type TextDeps } from "./deps";
+import { bookingCtx, latestEvents, newId, now, numberRef, record, type TextDeps } from "./deps";
 import { assertSendable, LookupUnavailableError, type DialSendChannel, type NumberSupports } from "./dial-messaging";
 
 /**
@@ -24,6 +25,11 @@ export class RoutingUnavailableError extends Error {
     super("Dial lookup is unavailable right now; the request was not sent. Try again shortly.");
     this.name = "RoutingUnavailableError";
   }
+}
+
+/** The owner opted out or paused while we were waiting on Dial. Nothing was sent. */
+export class TextingBlockedError extends Error {
+  override name = "TextingBlockedError";
 }
 
 const DAY_MS = 86_400_000;
@@ -121,22 +127,8 @@ export function candidateNumbers(business: Business, deps?: Pick<TextDeps, "owne
   return [...new Set([business.text_number_e164, business.phone_e164, ownerLine].filter((n): n is string => Boolean(n)))];
 }
 
-/** A PAUSE with a duration ends on its own; the next send checks and resumes. */
-export function resumeIfPauseElapsed(deps: TextDeps, business: Business): Business {
-  if (business.channel_state !== "paused") return business;
-  const pause = latestEvents(deps, "business.channel_changed", { business_id: business.id }).find((e) => e.payload.to === "paused");
-  const resumeAt = pause?.payload.resume_at as string | null | undefined;
-  if (!resumeAt || new Date(resumeAt).getTime() > now(deps).getTime()) return business;
-  const updated = updateRow(deps.db, "businesses", business.id, { channel_state: "text_enabled", updated_at: now(deps).toISOString() });
-  record(deps, {
-    type: "business.channel_changed",
-    actor: "system",
-    refs: { business_id: business.id },
-    payload: { from: "paused", to: "text_enabled", rail: railFor(deps, business) },
-    reason: "the owner's pause ran out",
-  });
-  return updated;
-}
+/** Direct answers to a keyword the owner just texted: they go out even when texting is off. */
+const KEYWORD_REPLIES: ReadonlySet<MessageKind> = new Set(["stop_confirmation", "help", "pause", "resume", "undo"]);
 
 export interface DeliverInput {
   business: Business;
@@ -150,14 +142,18 @@ export interface DeliverInput {
 }
 
 /**
- * The one place a text leaves Platypus. Re-checks ALLOWED_NUMBERS and the sms rule,
- * sends once, stores the row with Dial's message id, and emits message.sent. A failed
+ * The one place a text leaves Platypus. Re-checks consent (a STOP can land while a caller
+ * waits on a number lookup), ALLOWED_NUMBERS and the sms rule, sends once, stores the row with Dial's message id, and emits message.sent. A failed
  * send is recorded as message.send_failed and rethrown, never retried here.
  */
 export async function deliver(deps: TextDeps, input: DeliverInput): Promise<Message> {
   const refs = { business_id: input.business.id, ...(input.booking_id ? { booking_id: input.booking_id } : {}) };
   if (input.body.length >= 300) throw new Error(`Refusing to send ${input.body.length} characters; owner texts stay under 300`);
   assertSendable(input.to, input.channel, { allowedNumbers: deps.allowedNumbers, dialNumbers: deps.dialNumbers ?? [] });
+  if (!KEYWORD_REPLIES.has(input.kind)) {
+    const blocked = textingBlockedReason(deps, getRow(deps.db, "businesses", input.business.id) ?? input.business);
+    if (blocked) throw new TextingBlockedError(blocked);
+  }
   const attemptedAt = now(deps).toISOString();
   let sent: { id: string; from?: string };
   try {
@@ -232,6 +228,16 @@ export function textingBlockedReason(deps: TextDeps, business: Business): string
   return null;
 }
 
+/** deliver() for a booking request: an owner who opted out while we waited becomes a needs_call, like one who had before. */
+async function deliverRequest(deps: TextDeps, booking: Booking, input: Omit<DeliverInput, "kind" | "booking_id">): Promise<SendBookingResult> {
+  try {
+    return { message_id: (await deliver(deps, { ...input, kind: "booking_request", booking_id: booking.id })).id };
+  } catch (error) {
+    if (error instanceof TextingBlockedError) return needsCall(deps, input.business, booking, error.message);
+    throw error;
+  }
+}
+
 /**
  * OwnerChannels.sendBookingRequest (contracts/seams.ts): text an opted-in owner the
  * request, or say why a call is needed instead. Calling it twice for one booking
@@ -248,7 +254,7 @@ export async function sendBookingRequest(deps: TextDeps, input: { booking_id: st
   if (already) return { message_id: already.id };
   if (booking.status !== "pending") throw new Error(`Booking ${booking.short_code} is ${booking.status}, not pending; nothing to ask the owner`);
 
-  business = resumeIfPauseElapsed(deps, business);
+  business = resumeIfPauseElapsed(bookingCtx(deps), business, railFor(deps, business));
   const blocked = textingBlockedReason(deps, business);
   if (blocked) return needsCall(deps, business, booking, blocked);
 
@@ -276,17 +282,7 @@ export async function sendBookingRequest(deps: TextDeps, input: { booking_id: st
       continue;
     }
     const body = composeBookingRequest(booking, business.timezone);
-    const message = await deliver(deps, {
-      business,
-      to: route.to,
-      rail: route.rail,
-      channel: route.channel,
-      body,
-      kind: "booking_request",
-      booking_id: booking.id,
-      reason: "owner opted in to texts",
-    });
-    return { message_id: message.id };
+    return deliverRequest(deps, booking, { business, to: route.to, rail: route.rail, channel: route.channel, body, reason: "owner opted in to texts" });
   }
   return needsCall(deps, business, booking, `no number for this business can receive ${railFor(deps, business)}`, { tried: reasons });
 }
@@ -332,6 +328,6 @@ export async function resendLast(deps: TextDeps, bookingId: string, options: { f
     return { status: "already_sent", message_id: row.id };
   }
   if (match && lastRow && !options.force) return { status: "already_sent", message_id: lastRow.id };
-  const message = await deliver(deps, { ...base, reason: lastRow ? "resent on request" : "the earlier attempt never reached Dial" });
-  return { status: "resent", message_id: message.id };
+  const sent = await deliverRequest(deps, booking, { ...base, reason: lastRow ? "resent on request" : "the earlier attempt never reached Dial" });
+  return "needs_call" in sent ? sent : { status: "resent", message_id: sent.message_id };
 }

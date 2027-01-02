@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { auditEventLog } from "@platypus/shared/audit";
 import { BookingError, transition } from "@platypus/shared/booking";
 import { WAIT_DEFAULT_SECONDS, type OwnerChannels } from "@platypus/shared/contracts";
 import { createDarwin, type Darwin } from "@platypus/shared/darwin";
 import { getBusinessBySlug, getRow, openDb, seed, selectRows, updateRow, type Business, type Db } from "@platypus/shared/db";
-import { EventBus, listEvents } from "@platypus/shared/events";
+import { emit, EventBus, listEvents } from "@platypus/shared/events";
 import { DARWIN_FIXTURES, ScriptedDarwin, searchWith, startableAgent } from "@platypus/shared/testing";
 import { createGatewayTools, DISPATCH_FAILED_REASON, GatewayError, MAX_OPEN_PER_BUSINESS, RATE_LIMIT, STATE_TTL_MS, WAIT_RECHECK_MS, type GatewayDeps } from "./tools";
 
@@ -153,6 +154,14 @@ describe("request_booking", () => {
     expect(types().indexOf("hold.placed")).toBeGreaterThan(types().indexOf("booking.pending"));
   });
 
+  it("holds a time still to come when the window is already under way", async () => {
+    updateRow(db, "businesses", sal.id, { channel_state: "text_enabled" });
+    now = Date.parse("2026-10-12T21:07:00.000Z");
+    const { tools } = gateway();
+    const out = await tools.request_booking(request(), agent);
+    expect(getRow(db, "bookings", out.booking_id)).toMatchObject({ slot_start: "2026-10-12T21:15:00.000Z", slot_end: "2026-10-12T22:00:00.000Z" });
+  });
+
   it("falls back to a call when the text side says it needs one, releasing the hold", async () => {
     updateRow(db, "businesses", sal.id, { channel_state: "text_enabled" });
     const stub = stubOwner({ needs_call: true, reason: "no iMessage on that number" });
@@ -213,6 +222,23 @@ describe("request_booking", () => {
     expect(calls).toHaveLength(MAX_OPEN_PER_BUSINESS);
   });
 
+  it("expires unanswered requests whose time has passed, so they stop blocking the business", async () => {
+    const { tools } = gateway({ darwin: null });
+    const later = { start: "2026-10-20T19:00:00.000Z", end: "2026-10-21T00:00:00.000Z" };
+    const ask = (i: number, window = WINDOW) => tools.request_booking(request({ idempotency_key: `key-open-${i}00`, window }), { agent_id: `agent-${i}` });
+    const first = await ask(1);
+    await ask(2);
+    const open = await ask(3, later);
+    await expect(ask(4, later)).rejects.toMatchObject({ code: "too_many_open_requests" });
+
+    now = Date.parse(WINDOW.end);
+    await ask(5, later);
+    expect(getRow(db, "bookings", first.booking_id)!.status).toBe("expired");
+    expect(getRow(db, "bookings", open.booking_id)!.status).toBe("pending");
+    expect(listEvents(db, { type: "booking.expired" }).map((e) => [e.actor, e.payload.from])).toEqual([["system", "pending"], ["system", "pending"]]);
+    expect(auditEventLog(listEvents(db)).ok).toBe(true);
+  });
+
   it("forgets idempotency keys after an hour", async () => {
     const { tools } = gateway({ darwin: null });
     await tools.request_booking(request(), agent);
@@ -230,6 +256,84 @@ describe("request_booking", () => {
     const sent = darwin.acts[0]!.request as { message: string };
     expect(JSON.parse(sent.message)).toMatchObject({ requested_by: "Alex's assistant" });
     expect(sent.message).not.toContain("agent-id-xyz");
+  });
+});
+
+describe("an owner who steps back while Platypus waits", () => {
+  const texting = () => updateRow(db, "businesses", sal.id, { channel_state: "text_enabled", channel_pref: "imessage" });
+  const channel = (to: string, extra: Record<string, unknown> = {}) => {
+    updateRow(db, "businesses", sal.id, { channel_state: to as Business["channel_state"] });
+    emit(db, { type: "business.channel_changed", actor: "owner", refs: { business_id: sal.id }, payload: { from: "text_enabled", to, ...extra }, reason: "owner texted" }, { clock });
+  };
+  /** Darwin that lets `meanwhile` happen before it answers. */
+  const slowDarwin = (meanwhile: () => void): Darwin => {
+    const inner = new ScriptedDarwin();
+    return { canAct: false, act: inner.act.bind(inner), search: async (...args) => (meanwhile(), inner.search(...args)) };
+  };
+
+  it.each(["unlisted", "paused"])("contacts nobody once they are %s during the Darwin search", async (state) => {
+    texting();
+    const { tools, calls } = gateway({ darwin: slowDarwin(() => channel(state)) });
+    await expect(tools.request_booking(request(), agent)).rejects.toMatchObject({ code: "no_route" });
+    expect(calls).toEqual([]);
+    expect(selectRows(db, "bookings")).toEqual([]);
+  });
+
+  it("leaves them out of a search that was already running", async () => {
+    const { tools } = gateway({ darwin: slowDarwin(() => channel("unlisted")) });
+    expect((await tools.search_providers({ service: "oil change", location: "San Francisco" }, agent)).providers).toEqual([]);
+  });
+
+  it("does not phone them when the text side reports they opted out", async () => {
+    texting();
+    const stub = stubOwner();
+    const owner: OwnerChannels = {
+      ...stub.owner,
+      sendBookingRequest: async () => {
+        channel("unlisted");
+        return { needs_call: true, reason: "the owner opted out of texts (STOP)" };
+      },
+    };
+    const { tools } = gateway({ owner });
+    const out = await tools.request_booking(request(), agent);
+    expect(out.reasons).toContain(DISPATCH_FAILED_REASON);
+    expect(stub.calls).toEqual([]);
+    expect(listEvents(db, { type: "booking.dispatch_failed" })[0]!.payload.error).toMatch(/business is unlisted/);
+  });
+
+  it("lists and books them again once a timed pause has run out, and not before", async () => {
+    texting();
+    channel("paused", { resume_at: new Date(now + 86_400_000).toISOString() });
+    const { tools, calls } = gateway({ darwin: null });
+    const search = () => tools.search_providers({ service: "oil change", location: "San Francisco" }, agent);
+    expect((await search()).providers).toEqual([]);
+    await expect(tools.get_provider({ provider_id: sal.id }, agent)).rejects.toMatchObject({ code: "not_found" });
+
+    now += 2 * 86_400_000;
+    const window = { start: new Date(now + 86_400_000).toISOString(), end: new Date(now + 2 * 86_400_000).toISOString() };
+    expect(await tools.request_booking(request({ window }), agent)).toMatchObject({ route: "text" });
+    expect(calls.map((c) => c.via)).toEqual(["text"]);
+    expect(listEvents(db, { type: "business.channel_changed" }).at(-1)).toMatchObject({ actor: "system", payload: { from: "paused", to: "text_enabled", rail: "imessage" } });
+    expect((await search()).providers).toHaveLength(1);
+  });
+
+  it("shows a business whose pause ran out in search_providers and get_provider", async () => {
+    texting();
+    for (const look of [
+      (t: ReturnType<typeof gateway>["tools"]) => t.search_providers({ service: "oil change", location: "San Francisco" }, agent).then((r) => r.providers[0]),
+      (t: ReturnType<typeof gateway>["tools"]) => t.get_provider({ provider_id: sal.id }, agent),
+    ]) {
+      channel("paused", { resume_at: new Date(now - 1).toISOString() });
+      expect(await look(gateway({ darwin: null }).tools)).toMatchObject({ provider_id: sal.id, next_step: "text" });
+    }
+  });
+
+  it("keeps a pause with no end until the owner resumes", async () => {
+    texting();
+    channel("paused", { resume_at: null });
+    now += 365 * 86_400_000;
+    const { tools } = gateway({ darwin: null });
+    expect((await tools.search_providers({ service: "oil change", location: "San Francisco" }, agent)).providers).toEqual([]);
   });
 });
 

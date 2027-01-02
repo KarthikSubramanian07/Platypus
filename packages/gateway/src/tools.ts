@@ -4,6 +4,7 @@ import {
   OCCUPYING_STATUSES,
   placeHold,
   releaseHold,
+  resumeIfPauseElapsed,
   transition,
   type BookingContext,
 } from "@platypus/shared/booking";
@@ -91,6 +92,7 @@ export const WAIT_RECHECK_MS = 2_000;
 /** What the agent hears when the owner channel or Darwin fails; the raw error stays in the event log. */
 export const DISPATCH_FAILED_REASON = "could not reach the owner yet; still pending";
 const DEFAULT_SLOT_MINUTES = 30;
+const QUARTER_MS = 15 * 60_000;
 const MAX_SLOTS = 20;
 const OUTCOME_STATUS = { completed: "completed", no_show: "no_show", issue: "disputed" } as const;
 const STOPWORDS = new Set(["the", "and", "for", "near", "with", "service", "services", "shop", "book", "need", "appointment", "get"]);
@@ -161,6 +163,15 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
   const darwinCache = deps.darwinCache ?? new DarwinLookupCache(undefined, clock);
   const canAct = Boolean(deps.canAct && deps.darwin?.canAct);
   const record = (input: EmitInput) => emit(db, input, { bus, clock });
+
+  /**
+   * The business as it stands right now. Read it again after every wait: Darwin takes 10 to 30
+   * seconds, and an owner who texts STOP or PAUSE meanwhile must not be contacted.
+   */
+  const currentBusiness = (id: string): Business | undefined => {
+    const business = getBusiness(db, id);
+    return business && resumeIfPauseElapsed(bookingCtx, business);
+  };
 
   // ponytail: in-memory rate limits and idempotency keys reset on restart; move to a table if the gateway runs as more than one process.
   const recentCalls = new Map<string, number[]>();
@@ -339,7 +350,12 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
 
   /** Route text: hold the requested start so nobody else takes it while the owner reads the text. */
   function holdRequestedStart(booking: Booking, business: Business, window: Slot): { hold: Hold | null; reasons: string[] } {
-    const start = new Date(window.start);
+    const now = clock.now().getTime();
+    const nextQuarter = Math.ceil(now / QUARTER_MS) * QUARTER_MS;
+    // A window already under way ("any time before 5") has no future start to offer: hold the next quarter
+    // hour, or the owner would be asked about a time that is over and their yes refused as too late.
+    const asked = Date.parse(window.start);
+    const start = new Date(asked >= now ? asked : nextQuarter < Date.parse(window.end) ? nextQuarter : now);
     const end = Math.min(start.getTime() + serviceMinutes(business, booking.service) * 60_000, Date.parse(window.end));
     try {
       const hold = placeHold(bookingCtx, {
@@ -354,6 +370,18 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
       if (!(error instanceof BookingError && error.code === "slot_unavailable")) throw error;
       return { hold: null, reasons: ["the requested start is already held or booked; the owner will propose a time"] };
     }
+  }
+
+  /** The business's requests still waiting on an answer. One whose time is over can never get a yes, so it expires here. */
+  function openRequests(businessId: string): Booking[] {
+    const now = clock.now().getTime();
+    const over = (b: Booking) => b.window_end !== null && Math.max(Date.parse(b.window_end), b.slot_end ? Date.parse(b.slot_end) : 0) <= now;
+    const open = selectRows(db, "bookings", `business_id = ? AND status IN (${OPEN_STATUSES.map(() => "?").join(", ")})`, [businessId, ...OPEN_STATUSES]);
+    return open.filter((b) => {
+      if (!over(b)) return true;
+      transition(bookingCtx, b.id, "expired", { actor: "system", reason: "the requested time passed without an answer" });
+      return false;
+    });
   }
 
   function reroute(booking: Booking, to: BookingRoute, why: string): void {
@@ -411,7 +439,9 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
       const sent = await owner.sendBookingRequest(ref);
       if (!("needs_call" in sent)) return reasons;
       const why = sanitizeUntrustedText(sent.reason, 200);
-      if (business.do_not_call) throw new Error(`the owner cannot be texted (${why}) and the business is marked do-not-call`);
+      const fresh = currentBusiness(business.id) ?? business;
+      const noCall = fresh.do_not_call ? "marked do-not-call" : ["paused", "unlisted"].includes(fresh.channel_state) ? fresh.channel_state : null;
+      if (noCall) throw new Error(`the owner cannot be texted (${why}) and the business is ${noCall}`);
       if (hold) releaseHold(bookingCtx, hold.id, "system", "the owner will be called instead");
       reroute(booking, "call", `text not possible: ${why}`);
       await owner.startOnboardingCall(ref);
@@ -441,11 +471,12 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
 
       const lookups = new Map<string, DarwinLookup | null>();
       const providers: ProviderSummary[] = [];
-      for (const business of candidates) {
-        if (!lookups.has(business.trade)) {
-          const area = business.service_area ?? undefined;
-          lookups.set(business.trade, await consultDarwin({ trade: business.trade, service, area, budgetCents: input.budget_cents, deadline }, business.id, { refine: true }));
+      for (const candidate of candidates) {
+        if (!lookups.has(candidate.trade)) {
+          const area = candidate.service_area ?? undefined;
+          lookups.set(candidate.trade, await consultDarwin({ trade: candidate.trade, service, area, budgetCents: input.budget_cents, deadline }, candidate.id, { refine: true }));
         }
+        const business = currentBusiness(candidate.id) ?? candidate;
         const { route } = decideBookingRoute({ business, darwin: lookups.get(business.trade) ?? null, canAct });
         if (route) providers.push(summarize(business, route));
       }
@@ -456,7 +487,7 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
     }),
 
     get_provider: wrap("get_provider", async (input) => {
-      const business = getBusiness(db, input.provider_id);
+      const business = currentBusiness(input.provider_id);
       // ponytail: next_step here skips the Darwin lookup, so it never shows darwin_act; search_providers does the full check.
       const route = business ? decideBookingRoute({ business, darwin: null, canAct: false }).route : null;
       if (!business || !route) throw new GatewayError("not_found", `Provider not found or not taking requests: ${input.provider_id}`);
@@ -491,13 +522,14 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
 
     request_booking: wrap("request_booking", (input, ctx) =>
       once("request_booking", ctx, input.idempotency_key, input, async () => {
-        const business = getBusiness(db, input.provider_id);
-        if (!business) throw new GatewayError("not_found", `Provider not found: ${input.provider_id}`);
+        const asked = getBusiness(db, input.provider_id);
+        if (!asked) throw new GatewayError("not_found", `Provider not found: ${input.provider_id}`);
         assertRange(input.window, "window");
         if (Date.parse(input.window.end) <= clock.now().getTime()) throw new GatewayError("invalid_request", "The window has already passed");
         const service = sanitizeUntrustedText(input.service, 120);
 
-        const lookup = await consultDarwin({ trade: business.trade, service, area: business.service_area ?? undefined, deadline: input.window.end }, business.id, { reuseRecent: true });
+        const lookup = await consultDarwin({ trade: asked.trade, service, area: asked.service_area ?? undefined, deadline: input.window.end }, asked.id, { reuseRecent: true });
+        const business = currentBusiness(asked.id) ?? asked;
         const decision = decideBookingRoute({ business, darwin: lookup, canAct });
         if (!decision.route) {
           throw new GatewayError("no_route", `Platypus will not contact ${business.display_name}: ${decision.reasons.join("; ")}`);
@@ -506,7 +538,7 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
         // From here to createBooking nothing awaits, so a retry racing this call sees one or the other.
         const windowStart = new Date(input.window.start).toISOString();
         const windowEnd = new Date(input.window.end).toISOString();
-        const open = selectRows(db, "bookings", `business_id = ? AND status IN (${OPEN_STATUSES.map(() => "?").join(", ")})`, [business.id, ...OPEN_STATUSES]);
+        const open = openRequests(business.id);
         // An LLM that retries with a fresh idempotency key gets its open request back, and the owner is not contacted twice.
         const same = open.find(
           (b) =>

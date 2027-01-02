@@ -24,6 +24,12 @@ Spec B.5.4 lists `cancelled` as a destination but not as a state, and `cancel_bo
 **Holds last 10 minutes and never overlap.**
 `placeHold` refuses a slot that overlaps another business's active hold or a confirmed booking. It sweeps expired holds first, and `confirm()` re-checks expiry, so a hold that lapsed mid-call cannot be confirmed.
 
+**A yes counts only for the job it names, and only while there is still time.**
+A reply threaded to one of our texts, or carrying a short code, is about that job. If the job is no longer pending, the owner is told where it stands, and no other job is touched. A bare "Y" still answers the newest open request. `confirm()` also refuses a booking whose slot (or window, when it has no slot) is over; the text side then marks it `expired` and says so. Cost: an owner who threads a yes to the wrong text has to answer again.
+
+**An unanswered request expires once its time is over.**
+A business takes three open requests at once. `request_booking` first moves those whose window (and held slot, if any) has passed to `expired`, so silence cannot block a business for good. Cost: there is no timer, so a request nobody answered shows as pending until the next one arrives.
+
 **Short codes use an unambiguous alphabet.**
 Codes look like `SAL-4K2`. Why: codes are read aloud on calls and typed on phones, so 0, O, 1, I and L are excluded.
 
@@ -168,6 +174,17 @@ Agents name themselves in a header, and an agent can cancel a request and make i
 - One business is texted about at most ten new jobs in any hour.
 
 A refused text never turns into a call. The booking stays pending, and the refusal is recorded as an event. Do-not-call, consent, STOP and PAUSE are checked before either limit.
+
+**The owner's latest word is read again after every wait.**
+Darwin takes 10 to 30 seconds and Dial's lookups and call lists take their own time, so an owner can text STOP between the routing decision and the contact. The gateway reads the business again once Darwin answers and before it turns a text into a call, `deliver` checks consent right before each text, and the call service refuses an unlisted or paused business both before and after it asks Dial for live calls. A timed PAUSE that has run out is ended by the gateway or the text side, whichever looks first. Cost: an owner who opts out at that moment leaves the agent with a booking that stays pending.
+
+**Only Dial's answer ends a call we lost track of.**
+A webhook can be lost, a `POST /calls` can time out, and the process can stop while placing a call. Before the next call to that number, the call service asks Dial about each such call:
+- A call we still have as live five minutes after it was placed (the 120-second cap plus three minutes) is closed with `call.ended` only when Dial says it is over or that it has no such call.
+- A call whose placement is unknown is tied to the call Dial lists, or recorded as `call.placement_checked` with `found: false`. Both auditors accept a new attempt only after one of the two; anything else is still a blind retry.
+- A transcript Dial could not serve is fetched again after 1, 5, 30, 120 and 600 seconds, and once more before the next call, because it may hold the owner's do-not-call request. That request also sets `businesses.do_not_call`.
+
+If Dial does not answer, no call is placed. Cost: a business can wait for Dial to recover before its next call.
 
 **Agent and owner text is cleaned the same way at every boundary.**
 `sanitizeUntrustedText` runs on everything an agent or an owner supplies before it is stored, texted to an owner, or placed into a prompt:

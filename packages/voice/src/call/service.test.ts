@@ -1,13 +1,14 @@
+import { auditEventLog } from "@platypus/shared/audit";
 import { createBooking, getBooking } from "@platypus/shared/booking";
 import { DEMO_SHOP_SLUG, getBusinessBySlug, getRow, openDb, seed, selectRows, updateRow, type Db } from "@platypus/shared/db";
 import { listEvents, type PlatypusEvent } from "@platypus/shared/events";
 import { createFakeGateway, FakeDial, goldenCallScript, type CallScriptStep } from "@platypus/shared/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DialInsufficientCreditError, DialNetworkError, type DialCalls } from "../dial/client";
+import { DialApiError, DialInsufficientCreditError, DialNetworkError, type DialCalls } from "../dial/client";
 import { createFakeDialCalls } from "../dial/fake-adapter";
 import type { WireCall } from "../dial/wire";
 import { DISCLOSURE } from "./instruction";
-import { CallPlacementError, CallRefusedError, createCallService, MAX_CALLS_PER_NUMBER_PER_HOUR, type CallService } from "./service";
+import { CallPlacementError, CallRefusedError, createCallService, MAX_CALLS_PER_NUMBER_PER_HOUR, STALE_CALL_MS, TRANSCRIPT_RETRY_MS, type CallService } from "./service";
 
 const NOW = "2026-10-11T19:00:00.000Z";
 
@@ -40,6 +41,7 @@ function setup(options: {
   clock?: { now(): Date; advance?: (ms: number) => void };
   script?: (steps: CallScriptStep[]) => CallScriptStep[];
   calls?: (fake: FakeDial) => DialCalls;
+  sleep?: (ms: number) => Promise<void>;
 } = {}): Setup {
   const clock = options.clock ?? manualClock();
   const db = openDb(":memory:");
@@ -64,7 +66,7 @@ function setup(options: {
     ...(options.script ? { script: (_s, now) => options.script!(goldenCallScript({ now })) } : {}),
   });
   const calls = options.calls ? options.calls(fake) : createFakeDialCalls(fake);
-  const service = createCallService({ db, clock, calls, fromNumberId: "num_fake", demoMode: options.demoMode ?? false, textChannel: "imessage", anthropic: null });
+  const service = createCallService({ db, clock, calls, fromNumberId: "num_fake", demoMode: options.demoMode ?? false, textChannel: "imessage", anthropic: null, ...(options.sleep ? { sleep: options.sleep } : {}) });
   services.push(service);
   return { db, fake, calls, service, bookingId: booking.id, businessId: sal.id, phone: sal.phone_e164 };
 }
@@ -90,6 +92,11 @@ function stubCalls(over: Partial<DialCalls>): DialCalls {
     ...over,
   };
 }
+
+const DO_NOT_CALL = [
+  { speaker: "agent", text: DISCLOSURE, startMs: 0, endMs: 4_000 },
+  { speaker: "user", text: "Do not call me again.", startMs: 5_000, endMs: 6_000 },
+];
 
 describe("startOnboardingCall on the golden call", () => {
   it("places one call with the disclosure-first script, en-US, a female voice, a 120s cap and a stable Idempotency-Key", async () => {
@@ -258,11 +265,182 @@ describe("never two calls (non-negotiable 4)", () => {
   });
 });
 
+describe("calls whose ending we missed", () => {
+  const start = (s: Setup, service = s.service) => service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId });
+  const wire = (state: string, over: Partial<WireCall> = {}): WireCall => ({ id: "call_remote", to: "+14155550101", status: { state, ...(state === "Terminated" ? { terminationType: "completed" } : {}) }, createdAt: NOW, ...over });
+  const r4 = (s: Setup) => auditEventLog(listEvents(s.db)).violations.filter((v) => v.rule === "R4");
+
+  /** One call placed and never heard of again, `elapsed` ms ago. */
+  async function silent(over: Partial<DialCalls>, elapsed = STALE_CALL_MS + 1) {
+    const clock = manualClock();
+    let n = 0;
+    const calls = stubCalls({ placeCall: vi.fn(async () => wire("Queued", { id: n++ ? "call_second" : "call_remote" })), ...over });
+    const s = setup({ calls: () => calls, clock });
+    const { call_id } = await start(s);
+    clock.advance(elapsed);
+    return { s, calls, call_id };
+  }
+
+  it("closes a call Dial says is over, with an event, and only then places the next", async () => {
+    const { s, calls, call_id } = await silent({ getCall: vi.fn(async () => wire("Terminated", { duration: 42 })) });
+    await start(s);
+    expect(calls.getCall).toHaveBeenCalledWith("call_remote");
+    expect(getRow(s.db, "calls", call_id)).toMatchObject({ status: "Terminated", end_reason: "completed", duration_seconds: 42 });
+    expect(ofType(callEvents(s.db, call_id), "call.ended")).toHaveLength(1);
+    expect(r4(s)).toEqual([]);
+  });
+
+  it("closes a call whose last status was Terminated but whose end event never came", async () => {
+    const { s, call_id } = await silent({ getCall: vi.fn(async () => wire("Terminated")) }, 0);
+    await s.service.handleDialEvent({ id: "evt_term", type: "call.status_changed", data: { callId: "call_remote", status: { state: "Terminated" } } });
+    await start(s);
+    expect(ofType(callEvents(s.db, call_id), "call.ended")).toHaveLength(1);
+    expect(r4(s)).toEqual([]);
+  });
+
+  it("does not ask, and refuses, while the call could still be live", async () => {
+    const { s, calls } = await silent({}, STALE_CALL_MS - 1);
+    await expect(start(s)).rejects.toMatchObject({ code: "live_call" });
+    expect(calls.getCall).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["still live", async () => wire("In-Progress"), "live_call"],
+    ["in a state we cannot read", async () => wire("Unknown"), "cannot_verify"],
+    ["unreachable", async () => Promise.reject(new DialNetworkError("down")), "cannot_verify"],
+    ["failing", async () => Promise.reject(new DialApiError(502, null, "bad gateway")), "cannot_verify"],
+  ] as const)("keeps blocking when Dial is or says it is %s", async (_label, getCall, code) => {
+    const { s, calls, call_id } = await silent({ getCall });
+    await expect(start(s)).rejects.toMatchObject({ code });
+    expect(calls.placeCall).toHaveBeenCalledTimes(1);
+    expect(getRow(s.db, "calls", call_id)?.ended_at).toBeNull();
+  });
+
+  it("closes a call Dial answers it does not have", async () => {
+    const { s, call_id } = await silent({ getCall: async () => Promise.reject(new DialApiError(404, "not_found", "no such call")) });
+    await start(s);
+    expect(getRow(s.db, "calls", call_id)).toMatchObject({ status: "Terminated", end_reason: "not_found" });
+  });
+
+  it("reads the transcript it missed, and honors a do-not-call in it before dialing", async () => {
+    const { s, calls } = await silent({ getCall: async () => wire("Terminated", { transcriptTurns: DO_NOT_CALL }) });
+    await expect(start(s)).rejects.toMatchObject({ code: "do_not_call" });
+    expect(calls.placeCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers a row left behind by a crash while placing, whether or not the call went out", async () => {
+    for (const listed of [[], [wire("Terminated")]]) {
+      const clock = manualClock();
+      let crash = true;
+      const calls = stubCalls({
+        placeCall: vi.fn(async () => (crash ? new Promise<never>(() => undefined) : wire("Queued", { id: "call_second" }))),
+        listCalls: vi.fn(async () => (crash ? [] : listed)),
+      });
+      const s = setup({ calls: () => calls, clock });
+      void start(s);
+      await vi.waitFor(() => expect(calls.placeCall).toHaveBeenCalled());
+      crash = false;
+      const restarted = createCallService({ db: s.db, clock, calls, fromNumberId: "num_fake", demoMode: false, textChannel: "imessage", anthropic: null });
+      services.push(restarted);
+      await expect(start(s, restarted)).rejects.toMatchObject({ code: "live_call" });
+      clock.advance(STALE_CALL_MS + 1);
+      await start(s, restarted);
+      const types = listEvents(s.db).map((e) => e.type).filter((t) => t.startsWith("call."));
+      expect(types).toEqual(["call.placing", "call.refused", ...(listed.length ? ["call.placement_reconciled", "call.ended"] : ["call.placement_checked"]), "call.placing", "call.placed"]);
+      expect(r4(s)).toEqual([]);
+    }
+  });
+
+  it("records that Dial was asked about an unknown placement, so the next call is no blind retry", async () => {
+    const answers = [async () => Promise.reject(new DialNetworkError("timeout")), async () => wire("Queued", { id: "call_second" })];
+    const calls = stubCalls({ placeCall: vi.fn(() => answers.shift()!()) });
+    const s = setup({ calls: () => calls });
+    await expect(start(s)).rejects.toMatchObject({ code: "placement_unknown" });
+    await start(s);
+    const unknown = selectRows(s.db, "calls", "status = 'PlacementUnknown'")[0]!;
+    expect(ofType(callEvents(s.db, unknown.id), "call.placement_checked").map((e) => e.payload)).toEqual([{ found: false }]);
+    expect(r4(s)).toEqual([]);
+
+    // Dial may still report it late: the row can be claimed.
+    await s.service.handleDialEvent({ id: "evt_late", type: "call.ended", data: { callId: "call_remote", to: s.phone, status: "completed" } });
+    expect(getRow(s.db, "calls", unknown.id)).toMatchObject({ dial_call_id: "call_remote", status: "Terminated" });
+  });
+});
+
+describe("an event for a new call that beats its POST", () => {
+  it("is not handed to an older call whose placement is unknown", async () => {
+    let attempts = 0;
+    const calls = stubCalls({
+      placeCall: vi.fn(async () => {
+        if (attempts++ === 0) throw new DialNetworkError("timeout");
+        await s.service.handleDialEvent({ id: "evt_early", type: "call.status_changed", data: { callId: "call_second", to: s.phone, status: { state: "Ringing" } } });
+        return { id: "call_second", to: s.phone, status: { state: "Queued" }, createdAt: NOW } as WireCall;
+      }),
+    });
+    const s = setup({ calls: () => calls });
+    const start = () => s.service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId });
+    await expect(start()).rejects.toMatchObject({ code: "placement_unknown" });
+    const { call_id } = await start();
+    await s.service.idle();
+    expect(getRow(s.db, "calls", call_id)).toMatchObject({ dial_call_id: "call_second", status: "Ringing" });
+    expect(selectRows(s.db, "calls", "status = 'PlacementUnknown'")).toHaveLength(1);
+  });
+});
+
+describe("a transcript Dial cannot serve yet", () => {
+  const transcribed = { id: "evt_t", type: "call.transcribed", data: { callId: "call_remote" } };
+  const ready: WireCall = { id: "call_remote", to: "+14155550101", status: { state: "Terminated", terminationType: "completed" }, createdAt: NOW, transcriptTurns: DO_NOT_CALL };
+
+  async function called(getCall: DialCalls["getCall"]) {
+    const waits: number[] = [];
+    const s = setup({ calls: () => stubCalls({ getCall }), sleep: async (ms) => void waits.push(ms) });
+    await s.service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId });
+    await s.service.handleDialEvent({ id: "evt_end", type: "call.ended", data: { callId: "call_remote", status: "completed" } });
+    await s.service.handleDialEvent(transcribed);
+    for (let i = 0; i < 2 * TRANSCRIPT_RETRY_MS.length; i++) {
+      await new Promise((r) => setImmediate(r)); // lets the instant wait put the next try in the queue
+      await s.service.idle();
+    }
+    return { s, waits };
+  }
+
+  it("is fetched again with growing waits, and its do-not-call request reaches the business", async () => {
+    let tries = 0;
+    const { s, waits } = await called(async () => (++tries < 4 ? Promise.reject(new DialApiError(502, null, "bad gateway")) : ready));
+    expect(waits).toEqual(TRANSCRIPT_RETRY_MS.slice(0, 3));
+    expect(listEvents(s.db, { type: "call.do_not_call" })).toHaveLength(1);
+    expect(getRow(s.db, "businesses", s.businessId)?.do_not_call).toBe(true);
+  });
+
+  it("is asked for once more before the next call when every retry failed", async () => {
+    let down = true;
+    const { s, waits } = await called(async () => (down ? Promise.reject(new DialNetworkError("down")) : ready));
+    expect(waits).toEqual(TRANSCRIPT_RETRY_MS);
+    const again = () => s.service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId });
+    await expect(again()).rejects.toMatchObject({ code: "cannot_verify" });
+    down = false;
+    await expect(again()).rejects.toMatchObject({ code: "do_not_call" });
+    expect(s.calls.placeCall).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("refusals before dialing", () => {
   it("refuses a business marked do-not-call", async () => {
     const s = setup();
     updateRow(s.db, "businesses", s.businessId, { do_not_call: true });
     await expect(s.service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId })).rejects.toMatchObject({ code: "do_not_call" });
+  });
+
+  it.each([["unlisted", "opted_out"], ["paused", "paused"]] as const)("refuses a business that is %s, also when it happens while Dial is listing calls", async (state, code) => {
+    const s = setup();
+    const place = vi.spyOn(s.calls, "placeCall");
+    const list = s.calls.listCalls;
+    s.calls.listCalls = async (query) => {
+      updateRow(s.db, "businesses", s.businessId, { channel_state: state });
+      return list(query);
+    };
+    for (let i = 0; i < 2; i++) await expect(s.service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId })).rejects.toMatchObject({ code });
+    expect(place).not.toHaveBeenCalled();
   });
 
   it("refuses a seventh call to one phone within an hour, however many agents and bookings ask", async () => {

@@ -1,4 +1,4 @@
-import type { Booking } from "@platypus/shared/db";
+import type { Booking, BookingStatus } from "@platypus/shared/db";
 import { sanitizeUntrustedText } from "@platypus/shared/safety";
 import type { ReactionKind } from "./classify";
 import { formatCents } from "./money";
@@ -84,6 +84,25 @@ export function composeReceipt(booking: BookingFields, timeZone: string): string
 
 export function composeUndone(booking: BookingFields, timeZone: string): string {
   return `Undone: ${field(booking.service, 60) || "the job"}, ${whenLabel(booking, timeZone)} is cancelled. Ref ${booking.short_code}.`;
+}
+
+/** A yes that came after the job's time: nothing was booked, and the owner should not wait for anyone. */
+export function composeTooLate(booking: BookingFields, timeZone: string): string {
+  return `Thanks, but that time has passed, so nothing was booked: ${field(booking.service, 60) || "the job"}, ${whenLabel(booking, timeZone)}. Ref ${booking.short_code}.`;
+}
+
+const CLOSED_STATE: Partial<Record<BookingStatus, string>> = {
+  confirmed: "is already booked",
+  countered: "is waiting for the customer to answer the change you proposed",
+  rescheduled: "is being moved by the customer",
+  declined: "was already passed on",
+  expired: "has expired",
+  cancelled: "was cancelled",
+};
+
+/** A reply to one particular job that no longer needs an answer: say where that job stands, and that nothing moved. */
+export function composeClosed(booking: BookingFields & Pick<Booking, "status">, timeZone: string): string {
+  return `Thanks. ${field(booking.service, 60) || "That job"}, ${whenLabel(booking, timeZone)} (${booking.short_code}) ${CLOSED_STATE[booking.status] ?? "is already closed"}. Nothing changed.`;
 }
 
 export const DECLINE_ACK_COPY = "Got it, we'll let them know. Thanks!";

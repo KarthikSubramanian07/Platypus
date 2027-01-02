@@ -149,6 +149,17 @@ describe("reduce is safe to replay", () => {
     expect(JSON.stringify({ ...before, seen: [...before.seen] })).toBe(snapshot);
   });
 
+  it("branches from one state without either branch seeing the other's events", () => {
+    const base = reduceAll(GOLDEN_PATH.slice(0, 5));
+    const [a, b] = [GOLDEN_PATH[5]!, GOLDEN_PATH[6]!];
+    const left = reduceAll([a], base);
+    const right = reduceAll([b], base);
+    expect([...left.seen]).toEqual(GOLDEN_PATH.slice(0, 6).map((e) => e.id));
+    expect([...right.seen]).toEqual([...GOLDEN_PATH.slice(0, 5), b].map((e) => e.id));
+    expect([left.seen.has(b.id), right.seen.has(a.id), base.seen.has(a.id)]).toEqual([false, false, false]);
+    expect(reduceAll([a], right).eventCount).toBe(7);
+  });
+
   it("converges when the same run is replayed with new ids, as a refresh after /demo/replay sees it", () => {
     const one = reduceAll(GOLDEN_PATH);
     const two = reduceAll([...GOLDEN_PATH, ...rerun(GOLDEN_PATH, "r2")]);

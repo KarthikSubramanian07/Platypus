@@ -1047,6 +1047,19 @@ impl Auditor<'_> {
             if let Some(d) = str_of(field(p, "dial_call_id")) {
                 self.calls_by_dial_id.insert(d, cid.to_string());
             }
+        } else if let (Some(cid), "call.placement_checked") = (cid, ty) {
+            // Settled only by an explicit `found: false` about the very call that was unknown.
+            let not_there = field(p, "found").and_then(Value::as_bool) == Some(false);
+            let c = self.ensure_call(cid, &business_id, &booking_id);
+            if let Some(biz) = c.business_id.clone().filter(|_| not_there) {
+                if self
+                    .unresolved_placement
+                    .get(&biz)
+                    .is_some_and(|u| u == cid)
+                {
+                    self.unresolved_placement.remove(&biz);
+                }
+            }
         } else if let (Some(cid), "call.ended") = (cid, ty) {
             self.stats.calls_ended += 1;
             let c = self.ensure_call(cid, &business_id, &booking_id);

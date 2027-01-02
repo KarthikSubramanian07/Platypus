@@ -364,6 +364,20 @@ describe("R4: one live call per business, no blind retry, do-not-call", () => {
     expect(auditEventLog(M.events).ok).toBe(true);
   });
 
+  it("accepts a new attempt once Dial's list was asked again and does not show the unknown call, and nothing less", () => {
+    const attempt = (checked: { call_id: string; payload: Record<string, unknown> } | null) => {
+      const L = logBuilder();
+      L.add("call.placement_unknown", "system", { business_id: BIZ, call_id: "c1" });
+      if (checked) L.add("call.placement_checked", "system", { business_id: BIZ, call_id: checked.call_id }, checked.payload);
+      L.add("call.placing", "system", { business_id: BIZ, call_id: "c2" });
+      return errors(auditEventLog(L.events), "R4").length;
+    };
+    expect(attempt({ call_id: "c1", payload: { found: false } })).toBe(0);
+    expect(attempt(null)).toBe(1);
+    for (const payload of [{}, { found: true }, { found: null }, { found: "false" }, { found: 0 }]) expect(attempt({ call_id: "c1", payload })).toBe(1);
+    expect(attempt({ call_id: "c9", payload: { found: false } })).toBe(1);
+  });
+
   it("flags a call after call.do_not_call, unless the do-not-call signal was weak", () => {
     const L = logBuilder();
     L.add("call.do_not_call", "system", { business_id: BIZ, call_id: "c0" }, {}, { confidence: 0.95 });

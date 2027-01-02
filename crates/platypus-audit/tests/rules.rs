@@ -424,6 +424,31 @@ fn r4_one_live_call() {
 }
 
 #[test]
+fn r4_only_a_recorded_check_clears_an_unknown_placement() {
+    let attempt = |checked_call: &str, payload: serde_json::Value| {
+        let mut l = Log::default();
+        for (ty, call, payload) in [
+            ("call.placement_unknown", "c1", json!({})),
+            ("call.placement_checked", checked_call, payload),
+            ("call.placing", "c2", json!({})),
+        ] {
+            l.add(
+                ty,
+                "system",
+                json!({ "business_id": BIZ, "call_id": call }),
+                payload,
+            );
+        }
+        errors(&l.audit(), "R4")
+    };
+    assert_eq!(attempt("c1", json!({ "found": false })), 0);
+    assert_eq!(attempt("c1", json!({})), 1);
+    assert_eq!(attempt("c1", json!({ "found": true })), 1);
+    assert_eq!(attempt("c1", json!({ "found": "false" })), 1);
+    assert_eq!(attempt("c9", json!({ "found": false })), 1);
+}
+
+#[test]
 fn r5_well_formed() {
     let mut l = Log::default();
     l.add("note.added", "system", json!({}), json!({}));

@@ -79,9 +79,12 @@ export function createEventsApp({ db, bus = defaultBus, heartbeatMs = 15_000, ma
       stream.onAbort(() => unsubscribe());
 
       for (const event of allEvents(db, lastId ? { afterId: lastId } : {})) await write(event);
+      // Each awaited write lets more events in, so keep buffering until the buffer is empty:
+      // a live write in the middle would move the cursor past everything still queued.
+      while (pending.length) {
+        for (const event of pending.splice(0).sort((a, b) => (a.id < b.id ? -1 : 1))) await write(event);
+      }
       replaying = false;
-      for (const event of pending.sort((a, b) => (a.id < b.id ? -1 : 1))) await write(event);
-      pending.length = 0;
 
       await stream.writeSSE({ event: "ready", data: JSON.stringify({ cursor }) });
       while (!stream.aborted) {

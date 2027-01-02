@@ -10,8 +10,8 @@ Platypus makes phone-only businesses bookable by AI agents. An agent asks Platyp
 
 ```bash
 pnpm install
-pnpm verify          # lint, typecheck, unit, end to end, classifier eval, golden path, both auditors
-pnpm verify --quick  # skips the slower end-to-end and Rust differential steps
+pnpm verify          # lint, typecheck, every test (unit, end to end, classifier eval), golden path, both auditors
+pnpm verify --quick  # skips the slower Rust differential step
 ```
 
 No API keys and no network are needed. `pnpm verify` ends with a scorecard and exits 1 if anything fails. The Rust step runs only when `cargo` is installed.

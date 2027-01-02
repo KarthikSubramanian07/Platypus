@@ -430,6 +430,10 @@ export function auditEventLog(events: readonly PlatypusEvent[], opts: AuditOptio
       const c = ensureCall(callId, e);
       if (c.business_id && unresolvedPlacement.get(c.business_id)?.call_id === callId) unresolvedPlacement.delete(c.business_id);
       if (str(p.dial_call_id)) callsByDialId.set(str(p.dial_call_id)!, c);
+    } else if (type === "call.placement_checked" && callId) {
+      // Dial's list was asked again. Only a plain "it is not there" settles the call; anything else leaves it unknown.
+      const c = ensureCall(callId, e);
+      if (p.found === false && c.business_id && unresolvedPlacement.get(c.business_id)?.call_id === callId) unresolvedPlacement.delete(c.business_id);
     } else if (type === "call.ended" && callId) {
       stats.calls.ended++;
       const c = ensureCall(callId, e);
