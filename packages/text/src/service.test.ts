@@ -46,16 +46,24 @@ describe("the text golden path", () => {
     expect(h.outbox().at(-1)!.body).toBe(`Booked: brake inspection, Tue 10am. Ref ${booking.short_code}. Reply UNDO to reverse it.`);
   });
 
-  it("acknowledges in well under 200ms even when the reply needs a slow model", async () => {
-    const slow: ReplyModel = { name: "slow", classify: () => new Promise((r) => setTimeout(() => r({ class: "question", confidence: 0.9, extracted: { time: null, price_cents: null }, ambiguity: null, clarifying_question: null }), 400)) };
+  it("acknowledges the webhook before the model has answered", async () => {
+    // The model answers only when told to, so an acknowledgement that waited for it would never come.
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    const slow: ReplyModel = {
+      name: "slow",
+      classify: async () => {
+        await answered;
+        return { class: "question", confidence: 0.9, extracted: { time: null, price_cents: null }, ambiguity: null, clarifying_question: null };
+      },
+    };
     const h = harness({ model: slow });
     await h.service.sendBookingRequest({ booking_id: h.booking.id, business_id: h.sal.id });
-    const started = performance.now();
     const res = await h.post(h.inbound("hmm what is this about"));
-    const elapsed = performance.now() - started;
     expect(res.status).toBe(200);
-    expect(elapsed).toBeLessThan(200);
+    await vi.waitFor(() => expect(h.events("message.received")).toHaveLength(1));
     expect(h.events("reply.classified")).toHaveLength(0);
+    answer();
     await h.service.drain();
     expect(h.events("reply.classified")).toHaveLength(1);
   });
