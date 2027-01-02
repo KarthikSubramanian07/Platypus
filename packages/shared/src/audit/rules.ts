@@ -43,7 +43,7 @@ export const AUDIT_RULES: Readonly<Record<AuditRuleId, AuditRule>> = {
     title: "One live call per business, no blind retries, do-not-call honored",
     non_negotiables: [4],
     checks:
-      "call.placed..call.ended windows never overlap for one business. No new call while an earlier placement is unknown and unreconciled (that would be a blind retry). No call after call.do_not_call for that business.",
+      "call.placed..call.ended windows never overlap for one business. No new call while an earlier placement is unknown (that would be a blind retry): first call.placement_reconciled ties it to a Dial call, or call.placement_checked records that Dial's list does not show it. No call after call.do_not_call for that business.",
   },
   R5: {
     id: "R5",
