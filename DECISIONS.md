@@ -27,6 +27,9 @@ Spec B.5.4 lists `cancelled` as a destination but not as a state, and `cancel_bo
 **A yes counts only for the job it names, and only while there is still time.**
 A reply threaded to one of our texts, or carrying a short code, is about that job. If the job is no longer pending, the owner is told where it stands, and no other job is touched. A bare "Y" still answers the newest open request. `confirm()` also refuses a booking whose slot (or window, when it has no slot) is over; the text side then marks it `expired` and says so. Cost: an owner who threads a yes to the wrong text has to answer again.
 
+**An unanswered request expires once its time is over.**
+A business takes three open requests at once. `request_booking` first moves those whose window (and held slot, if any) has passed to `expired`, so silence cannot block a business for good. Cost: there is no timer, so a request nobody answered shows as pending until the next one arrives.
+
 **Short codes use an unambiguous alphabet.**
 Codes look like `SAL-4K2`. Why: codes are read aloud on calls and typed on phones, so 0, O, 1, I and L are excluded.
 

@@ -372,6 +372,18 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
     }
   }
 
+  /** The business's requests still waiting on an answer. One whose time is over can never get a yes, so it expires here. */
+  function openRequests(businessId: string): Booking[] {
+    const now = clock.now().getTime();
+    const over = (b: Booking) => b.window_end !== null && Math.max(Date.parse(b.window_end), b.slot_end ? Date.parse(b.slot_end) : 0) <= now;
+    const open = selectRows(db, "bookings", `business_id = ? AND status IN (${OPEN_STATUSES.map(() => "?").join(", ")})`, [businessId, ...OPEN_STATUSES]);
+    return open.filter((b) => {
+      if (!over(b)) return true;
+      transition(bookingCtx, b.id, "expired", { actor: "system", reason: "the requested time passed without an answer" });
+      return false;
+    });
+  }
+
   function reroute(booking: Booking, to: BookingRoute, why: string): void {
     updateRow(db, "bookings", booking.id, { route: to, updated_at: clock.now().toISOString() });
     record({
@@ -526,7 +538,7 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
         // From here to createBooking nothing awaits, so a retry racing this call sees one or the other.
         const windowStart = new Date(input.window.start).toISOString();
         const windowEnd = new Date(input.window.end).toISOString();
-        const open = selectRows(db, "bookings", `business_id = ? AND status IN (${OPEN_STATUSES.map(() => "?").join(", ")})`, [business.id, ...OPEN_STATUSES]);
+        const open = openRequests(business.id);
         // An LLM that retries with a fresh idempotency key gets its open request back, and the owner is not contacted twice.
         const same = open.find(
           (b) =>

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { auditEventLog } from "@platypus/shared/audit";
 import { BookingError, transition } from "@platypus/shared/booking";
 import { WAIT_DEFAULT_SECONDS, type OwnerChannels } from "@platypus/shared/contracts";
 import { createDarwin, type Darwin } from "@platypus/shared/darwin";
@@ -219,6 +220,23 @@ describe("request_booking", () => {
     for (let i = 0; i < MAX_OPEN_PER_BUSINESS; i++) await tools.request_booking(request({ idempotency_key: `key-open-${i}` }), { agent_id: `agent-${i}` });
     await expect(tools.request_booking(request({ idempotency_key: "key-open-x" }), { agent_id: "agent-x" })).rejects.toMatchObject({ code: "too_many_open_requests" });
     expect(calls).toHaveLength(MAX_OPEN_PER_BUSINESS);
+  });
+
+  it("expires unanswered requests whose time has passed, so they stop blocking the business", async () => {
+    const { tools } = gateway({ darwin: null });
+    const later = { start: "2026-10-20T19:00:00.000Z", end: "2026-10-21T00:00:00.000Z" };
+    const ask = (i: number, window = WINDOW) => tools.request_booking(request({ idempotency_key: `key-open-${i}00`, window }), { agent_id: `agent-${i}` });
+    const first = await ask(1);
+    await ask(2);
+    const open = await ask(3, later);
+    await expect(ask(4, later)).rejects.toMatchObject({ code: "too_many_open_requests" });
+
+    now = Date.parse(WINDOW.end);
+    await ask(5, later);
+    expect(getRow(db, "bookings", first.booking_id)!.status).toBe("expired");
+    expect(getRow(db, "bookings", open.booking_id)!.status).toBe("pending");
+    expect(listEvents(db, { type: "booking.expired" }).map((e) => [e.actor, e.payload.from])).toEqual([["system", "pending"], ["system", "pending"]]);
+    expect(auditEventLog(listEvents(db)).ok).toBe(true);
   });
 
   it("forgets idempotency keys after an hour", async () => {
