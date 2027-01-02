@@ -90,6 +90,8 @@ export interface ListEventsQuery {
   bookingId?: string;
   businessId?: string;
   type?: string;
+  /** Any of these types. */
+  types?: readonly string[];
   limit?: number;
 }
 
@@ -124,6 +126,10 @@ export function listEvents(db: Db, query: ListEventsQuery = {}): PlatypusEvent[]
   if (query.type) {
     where.push("type = ?");
     params.push(query.type);
+  }
+  if (query.types) {
+    where.push(`type IN (${query.types.map(() => "?").join(", ")})`);
+    params.push(...query.types);
   }
   const sql = `SELECT * FROM events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id LIMIT ?`;
   params.push(clampLimit(query.limit));

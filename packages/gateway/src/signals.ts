@@ -1,6 +1,9 @@
 import type { Signals } from "@platypus/shared/contracts";
-import type { Db } from "@platypus/shared/db";
-import { listEvents } from "@platypus/shared/events";
+import { BOOKING_STATUSES, type Db } from "@platypus/shared/db";
+import { allEvents } from "@platypus/shared/events";
+
+/** The only events that carry a price, a reply or an outcome. Searches and polls log far more, and say nothing here. */
+const SIGNAL_TYPES = [...BOOKING_STATUSES.map((s) => `booking.${s}`), "booking.slot_agreed", "booking.transcript_candidate", "message.sent", "message.received"];
 
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
@@ -18,14 +21,12 @@ function median(values: number[]): number {
  *  - acceptance: confirmed / (confirmed + declined), one outcome per booking.
  */
 export function computeSignals(db: Db, businessId: string): Signals {
-  // ponytail: full scan of the business's events per call; precompute if a business ever has >10k events.
-  const events = listEvents(db, { businessId, limit: 10_000 });
   const prices = new Map<string, number>();
   const sentAt = new Map<string, number>();
   const replySeconds: number[] = [];
   const outcomes = new Map<string, boolean>();
 
-  for (const event of events) {
+  for (const event of allEvents(db, { businessId, types: SIGNAL_TYPES })) {
     const key = event.refs.booking_id ?? event.id;
     const price = event.payload.price_cents;
     if (event.actor !== "agent" && typeof price === "number" && Number.isInteger(price) && price >= 0) prices.set(key, price);
