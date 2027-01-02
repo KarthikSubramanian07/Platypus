@@ -108,6 +108,25 @@ describe("GET /events/stream", () => {
     expect(messages.map((m) => (JSON.parse(m.data) as PlatypusEvent).type)).toEqual(["two", "three"]);
   });
 
+  it("loses nothing and repeats nothing when events keep arriving during the catch-up", async () => {
+    const { db, bus } = setup();
+    const add = () => emit(db, { type: "t", actor: "system" }, { bus });
+    const sent = Array.from({ length: 50 }, () => add().id);
+    const app = createEventsApp({ db, bus });
+    const reader = (await app.request("/events/stream")).body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    const received = () => [...text.matchAll(/^id: ?(\S+)/gm)].map((m) => m[1]);
+    // One new event per chunk read: the backlog, the buffered events and the live ones interleave.
+    for (let i = 0; i < 400; i++) {
+      text += decoder.decode((await reader.read()).value, { stream: true });
+      sent.push(add().id);
+    }
+    while (!text.includes(sent.at(-1)!)) text += decoder.decode((await reader.read()).value, { stream: true });
+    await reader.cancel();
+    expect(received()).toEqual(sent);
+  });
+
   it("caps open streams and frees a slot when a client disconnects", async () => {
     const { db, bus } = setup();
     emit(db, { type: "one", actor: "system" }, { bus });
