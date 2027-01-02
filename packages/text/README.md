@@ -28,7 +28,7 @@ Dial ──POST /events/wait loop───────┤ dedupe: event id, then
 
 1. A consent on record, and the business is `text_enabled` (not `paused`, not `unlisted`). Otherwise `{needs_call: true, reason}`.
 2. A number that can receive on the rail. iMessage and WhatsApp need Dial's lookup to say so (cached in the event log for 24 hours; a 502 is "ask again", never "no"). The `dial` rail sends `sms` only to numbers in `DIAL_OWNER_NUMBERS`.
-3. `ALLOWED_NUMBERS` and the sms rule, checked again immediately before `POST /messages`.
+3. Consent (a STOP can arrive during the lookup), `ALLOWED_NUMBERS` and the sms rule, checked again immediately before `POST /messages`. Only the answer to a keyword skips the consent check.
 4. One send. `POST /messages` is not idempotent, so `resendLast` asks `GET /messages` first.
 
 ## Evals

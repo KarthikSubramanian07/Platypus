@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { getActiveConsent, getRow, selectRows } from "@platypus/shared/db";
+import { auditEventLog } from "@platypus/shared/audit";
 import { NumberNotAllowedError } from "@platypus/shared/safety";
 import { HELP_COPY, RESUME_COPY, STOP_COPY } from "./copy";
 import { createEventsConsumer } from "./events-consumer";
@@ -300,6 +301,70 @@ describe("replies that are not a plain yes", () => {
     await h.service.drain();
     expect(h.outbox()).toEqual([]);
     expect(h.events("reply.classified")).toHaveLength(0);
+  });
+});
+
+describe("an owner who opts out while Dial is being asked about their number", () => {
+  /** Holds the next lookup open until released, and says when it was reached. */
+  function slowLookup(h: ReturnType<typeof harness>) {
+    const lookup = h.messaging.lookup;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const reached = new Promise<void>((resolve) => {
+      h.messaging.lookup = async (number) => {
+        resolve();
+        await gate;
+        return lookup(number);
+      };
+    });
+    return { reached, release };
+  }
+
+  it.each([
+    ["STOP", "no text consent on record"],
+    ["PAUSE", "the owner paused texts"],
+  ])("sends no job text after %s", async (word, reason) => {
+    const h = harness();
+    const { reached, release } = slowLookup(h);
+    const sending = h.service.sendBookingRequest({ booking_id: h.booking.id, business_id: h.sal.id });
+    await reached;
+    await h.post(h.inbound(word));
+    await h.service.drain();
+    release();
+    expect(await sending).toEqual({ needs_call: true, reason });
+    expect(h.events("message.sent").map((e) => e.payload.kind)).toEqual([word === "STOP" ? "stop_confirmation" : "pause"]);
+    // The harness seeds its consent without an event, so the audit can only judge the STOP log.
+    if (word === "STOP") expect(auditEventLog(h.events()).ok).toBe(true);
+  });
+
+  it("resends nothing either", async () => {
+    const h = harness({ overrides: { lookupMaxAgeMs: 0 } });
+    await h.service.sendBookingRequest({ booking_id: h.booking.id, business_id: h.sal.id });
+    h.clock.advance(1_000);
+    const { reached, release } = slowLookup(h);
+    const resending = h.service.resendLast(h.booking.id, { force: true });
+    await reached;
+    await h.post(h.inbound("STOP"));
+    await h.service.drain();
+    release();
+    expect(await resending).toEqual({ needs_call: true, reason: "no text consent on record" });
+    expect(h.events("message.sent").map((e) => e.payload.kind)).toEqual(["booking_request", "stop_confirmation"]);
+  });
+
+  it("drops a reply to an earlier text", async () => {
+    // The owner writes over SMS, so answering on iMessage needs a fresh lookup.
+    const h = harness({ overrides: { lookupMaxAgeMs: 0 } });
+    await h.service.sendBookingRequest({ booking_id: h.booking.id, business_id: h.sal.id });
+    h.clock.advance(1_000);
+    const { reached, release } = slowLookup(h);
+    const answering = h.service.handleInbound({ provider_message_id: "m_sms", from: h.sal.phone_e164, to: OUR_NUMBER, channel: "imessage", dial_channel: "sms", body: "N", received_at: h.clock.now().toISOString() });
+    await reached;
+    await h.post(h.inbound("STOP"));
+    await h.service.drain();
+    release();
+    expect(await answering).toMatchObject({ action: "declined" });
+    expect(h.events("message.not_sent").at(-1)!.payload).toMatchObject({ kind: "ack", reason: "no text consent on record" });
+    expect(h.events("message.sent").map((e) => e.payload.kind)).toEqual(["booking_request", "stop_confirmation"]);
   });
 });
 

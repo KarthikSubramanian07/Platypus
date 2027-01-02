@@ -23,7 +23,7 @@ const PLACEMENT_UNKNOWN = "PlacementUnknown";
 const LOCAL_LIVE = [PLACING, "Queued", "Ringing", "In-Progress"];
 const STATE_ORDER = [PLACING, PLACEMENT_UNKNOWN, "Queued", "Ringing", "In-Progress", "Terminated"];
 
-export type CallRefusal = "not_found" | "booking_mismatch" | "do_not_call" | "no_phone" | "live_call" | "cannot_verify" | "rate_limited";
+export type CallRefusal = "not_found" | "booking_mismatch" | "do_not_call" | "opted_out" | "paused" | "no_phone" | "live_call" | "cannot_verify" | "rate_limited";
 
 /**
  * Calls one phone may receive from us in any hour, across every booking and agent. Agents
@@ -108,6 +108,15 @@ export function createCallService(options: CallServiceOptions): CallService {
     throw new CallRefusedError(code, message);
   }
 
+  /** Why this owner must not be rung, from the database as it is now: they can text STOP while we wait on Dial. */
+  function refuseIfUnwanted(businessId: string, refs: Record<string, string>): void {
+    const business = getBusiness(db, businessId);
+    const dncEvent = selectRows(db, "events", "business_id = ? AND type = 'call.do_not_call' AND confidence >= 0.9", [businessId])[0];
+    if (business?.do_not_call || dncEvent) refuse("do_not_call", "The owner asked not to be called again", refs);
+    if (business?.channel_state === "unlisted") refuse("opted_out", "The owner opted out (STOP)", refs);
+    if (business?.channel_state === "paused") refuse("paused", "The owner paused Platypus", refs);
+  }
+
   // ---- Placing the call ---------------------------------------------------------
 
   async function startOnboardingCall(input: { booking_id: string; business_id: string }): Promise<{ call_id: string }> {
@@ -116,8 +125,7 @@ export function createCallService(options: CallServiceOptions): CallService {
     const business = getBusiness(db, input.business_id);
     if (!booking || !business) return refuse("not_found", "Unknown booking or business", refs);
     if (booking.business_id !== business.id) return refuse("booking_mismatch", "The booking belongs to a different business", refs);
-    const dncEvent = selectRows(db, "events", "business_id = ? AND type = 'call.do_not_call' AND confidence >= 0.9", [business.id])[0];
-    if (business.do_not_call || dncEvent) return refuse("do_not_call", "The owner asked not to be called again", refs);
+    refuseIfUnwanted(business.id, refs);
     const to = business.phone_e164;
     if (!to) return refuse("no_phone", "The business has no phone number", refs);
     const hourAgo = new Date(clock.now().getTime() - 3_600_000).toISOString();
@@ -138,6 +146,7 @@ export function createCallService(options: CallServiceOptions): CallService {
         return refuse("cannot_verify", `Could not list Dial calls to check for a live one: ${(error as Error).message}`, refs);
       }
       if (dialLive) return refuse("live_call", "Dial shows a call to this number is already live", refs);
+      refuseIfUnwanted(business.id, refs);
       return await place(booking, business.id, to);
     } finally {
       placing.delete(to);

@@ -265,6 +265,18 @@ describe("refusals before dialing", () => {
     await expect(s.service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId })).rejects.toMatchObject({ code: "do_not_call" });
   });
 
+  it.each([["unlisted", "opted_out"], ["paused", "paused"]] as const)("refuses a business that is %s, also when it happens while Dial is listing calls", async (state, code) => {
+    const s = setup();
+    const place = vi.spyOn(s.calls, "placeCall");
+    const list = s.calls.listCalls;
+    s.calls.listCalls = async (query) => {
+      updateRow(s.db, "businesses", s.businessId, { channel_state: state });
+      return list(query);
+    };
+    for (let i = 0; i < 2; i++) await expect(s.service.startOnboardingCall({ booking_id: s.bookingId, business_id: s.businessId })).rejects.toMatchObject({ code });
+    expect(place).not.toHaveBeenCalled();
+  });
+
   it("refuses a seventh call to one phone within an hour, however many agents and bookings ask", async () => {
     const s = setup();
     const now = manualClock().now().getTime();

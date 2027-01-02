@@ -4,6 +4,7 @@ import {
   OCCUPYING_STATUSES,
   placeHold,
   releaseHold,
+  resumeIfPauseElapsed,
   transition,
   type BookingContext,
 } from "@platypus/shared/booking";
@@ -161,6 +162,15 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
   const darwinCache = deps.darwinCache ?? new DarwinLookupCache(undefined, clock);
   const canAct = Boolean(deps.canAct && deps.darwin?.canAct);
   const record = (input: EmitInput) => emit(db, input, { bus, clock });
+
+  /**
+   * The business as it stands right now. Read it again after every wait: Darwin takes 10 to 30
+   * seconds, and an owner who texts STOP or PAUSE meanwhile must not be contacted.
+   */
+  const currentBusiness = (id: string): Business | undefined => {
+    const business = getBusiness(db, id);
+    return business && resumeIfPauseElapsed(bookingCtx, business);
+  };
 
   // ponytail: in-memory rate limits and idempotency keys reset on restart; move to a table if the gateway runs as more than one process.
   const recentCalls = new Map<string, number[]>();
@@ -411,7 +421,9 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
       const sent = await owner.sendBookingRequest(ref);
       if (!("needs_call" in sent)) return reasons;
       const why = sanitizeUntrustedText(sent.reason, 200);
-      if (business.do_not_call) throw new Error(`the owner cannot be texted (${why}) and the business is marked do-not-call`);
+      const fresh = currentBusiness(business.id) ?? business;
+      const noCall = fresh.do_not_call ? "marked do-not-call" : ["paused", "unlisted"].includes(fresh.channel_state) ? fresh.channel_state : null;
+      if (noCall) throw new Error(`the owner cannot be texted (${why}) and the business is ${noCall}`);
       if (hold) releaseHold(bookingCtx, hold.id, "system", "the owner will be called instead");
       reroute(booking, "call", `text not possible: ${why}`);
       await owner.startOnboardingCall(ref);
@@ -441,11 +453,12 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
 
       const lookups = new Map<string, DarwinLookup | null>();
       const providers: ProviderSummary[] = [];
-      for (const business of candidates) {
-        if (!lookups.has(business.trade)) {
-          const area = business.service_area ?? undefined;
-          lookups.set(business.trade, await consultDarwin({ trade: business.trade, service, area, budgetCents: input.budget_cents, deadline }, business.id, { refine: true }));
+      for (const candidate of candidates) {
+        if (!lookups.has(candidate.trade)) {
+          const area = candidate.service_area ?? undefined;
+          lookups.set(candidate.trade, await consultDarwin({ trade: candidate.trade, service, area, budgetCents: input.budget_cents, deadline }, candidate.id, { refine: true }));
         }
+        const business = currentBusiness(candidate.id) ?? candidate;
         const { route } = decideBookingRoute({ business, darwin: lookups.get(business.trade) ?? null, canAct });
         if (route) providers.push(summarize(business, route));
       }
@@ -456,7 +469,7 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
     }),
 
     get_provider: wrap("get_provider", async (input) => {
-      const business = getBusiness(db, input.provider_id);
+      const business = currentBusiness(input.provider_id);
       // ponytail: next_step here skips the Darwin lookup, so it never shows darwin_act; search_providers does the full check.
       const route = business ? decideBookingRoute({ business, darwin: null, canAct: false }).route : null;
       if (!business || !route) throw new GatewayError("not_found", `Provider not found or not taking requests: ${input.provider_id}`);
@@ -491,13 +504,14 @@ export function createGatewayTools(deps: GatewayDeps): GatewayTools {
 
     request_booking: wrap("request_booking", (input, ctx) =>
       once("request_booking", ctx, input.idempotency_key, input, async () => {
-        const business = getBusiness(db, input.provider_id);
-        if (!business) throw new GatewayError("not_found", `Provider not found: ${input.provider_id}`);
+        const asked = getBusiness(db, input.provider_id);
+        if (!asked) throw new GatewayError("not_found", `Provider not found: ${input.provider_id}`);
         assertRange(input.window, "window");
         if (Date.parse(input.window.end) <= clock.now().getTime()) throw new GatewayError("invalid_request", "The window has already passed");
         const service = sanitizeUntrustedText(input.service, 120);
 
-        const lookup = await consultDarwin({ trade: business.trade, service, area: business.service_area ?? undefined, deadline: input.window.end }, business.id, { reuseRecent: true });
+        const lookup = await consultDarwin({ trade: asked.trade, service, area: asked.service_area ?? undefined, deadline: input.window.end }, asked.id, { reuseRecent: true });
+        const business = currentBusiness(asked.id) ?? asked;
         const decision = decideBookingRoute({ business, darwin: lookup, canAct });
         if (!decision.route) {
           throw new GatewayError("no_route", `Platypus will not contact ${business.display_name}: ${decision.reasons.join("; ")}`);

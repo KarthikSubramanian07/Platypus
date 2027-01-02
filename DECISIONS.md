@@ -169,6 +169,9 @@ Agents name themselves in a header, and an agent can cancel a request and make i
 
 A refused text never turns into a call. The booking stays pending, and the refusal is recorded as an event. Do-not-call, consent, STOP and PAUSE are checked before either limit.
 
+**The owner's latest word is read again after every wait.**
+Darwin takes 10 to 30 seconds and Dial's lookups and call lists take their own time, so an owner can text STOP between the routing decision and the contact. The gateway reads the business again once Darwin answers and before it turns a text into a call, `deliver` checks consent right before each text, and the call service refuses an unlisted or paused business both before and after it asks Dial for live calls. A timed PAUSE that has run out is ended by the gateway or the text side, whichever looks first. Cost: an owner who opts out at that moment leaves the agent with a booking that stays pending.
+
 **Agent and owner text is cleaned the same way at every boundary.**
 `sanitizeUntrustedText` runs on everything an agent or an owner supplies before it is stored, texted to an owner, or placed into a prompt:
 - It folds fullwidth letters to ASCII, so `ｈｔｔｐｓ：／／` reads as `https://`.
